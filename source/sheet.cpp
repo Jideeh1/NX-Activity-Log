@@ -1,0 +1,308 @@
+#include "app.h"
+
+#include <algorithm>
+#include <cstdio>
+
+static float midY(float y, float h, int pt, int kind = 1) { return y + h / 2 - lineH(pt, kind) * .5f; }
+
+// =================================================================== game sheet
+static Anim detIn, detStep;
+static int detGi = 0;
+
+void openDet(int gi, const std::vector<int>& list) {
+    if (list.empty()) return;
+    S.dl = list;
+    S.di = 0;
+    for (int i = 0; i < (int)list.size(); i++) if (list[i] == gi) S.di = i;
+    S.det = true;
+    detGi = gi;
+    detIn.t = 1;
+    detStep.set(0);
+}
+static void closeDet() { S.det = false; detIn.t = 0; }
+static void stepDet(int d) {
+    int n = (int)S.dl.size();
+    if (n < 2) return;
+    S.di = (S.di + d + n) % n;
+    detGi = S.dl[S.di];
+    detStep.set((float)d);
+    detStep.t = 0;
+}
+
+void detPress(int b) {
+    if (b == B_B) closeDet();
+    else if (b == B_UP) stepDet(-1);
+    else if (b == B_DOWN) stepDet(1);
+    else if (b == B_A) launchGame(detGi);
+    else if (b == B_X) exportCsv();
+    else if (b == B_PLUS) { closeDet(); S.bye = true; }
+    else if (b == B_L || b == B_R) { closeDet(); setView(S.view + (b == B_R ? 1 : -1)); }
+}
+
+void detDraw(float dt) {
+    detIn.step(dt, 11);
+    detStep.step(dt, 10);
+    if (detIn.v < .01f && !S.det) return;
+    User& u = U();
+    if (detGi >= (int)u.games.size()) { S.det = false; return; }
+    Game& g = u.games[detGi];
+    float k = clampf(detIn.v, 0, 1), sa = gAlpha;
+    gAlpha = k;
+    if (S.det) { setTitle(g.name, dur(g.mins)); setAcc(g.col); }
+
+    rrect(0, 0, 1280, 720, 0, hexc(0xf1f3f8));
+    glow(160, 120, 480, withA(g.col, .45f));
+    glow(1180, 680, 400, withA(hexc(0xa5f3fc), .5f));
+    float oy = (1 - easeOut(k)) * 20;
+
+    int n = (int)S.dl.size();
+    float sh = detStep.v * 140;
+    if (n > 1) {
+        Game& pv = u.games[S.dl[(S.di + n - 1) % n]];
+        Game& nx = u.games[S.dl[(S.di + 1) % n]];
+        float sa2 = gAlpha;
+        gAlpha = k * .9f;
+        framed(pv.icon, pv.col, pv.ini, 126, 82 + sh + oy, 116, 116, 10);
+        framed(nx.icon, nx.col, nx.ini, 126, 514 + sh + oy, 116, 116, 10);
+        gAlpha = sa2;
+        addHit(126, 82, 116, 116, [] { stepDet(-1); });
+        addHit(126, 514, 116, 116, [] { stepDet(1); });
+    }
+    framed(g.icon, g.col, g.ini, 50, 222 + sh * .3f + oy, 268, 268, 16, 6);
+    focusRing(50, 222 + sh * .3f + oy, 268, 268, 16);
+    medalsFor(detGi, 332, 208 + oy, 54, true);
+
+    float cx = 358, y = 92 + oy;
+    int rank = detGi + 1;
+    text(u.name + "'s play sheet" + (rank == 1 ? "  " + EMO.at("crown") : ""), 13, 1, cx, y, hexc(MUTE));
+    text(g.name, 40, 1, cx, y + 16, hexc(INK), 0, 520);
+    float py = y + 82;
+    float lw = textW("Playtime:", 15, 1), dw = textW(dur(g.mins), 15, 1);
+    float pw = 16 + lw + 12 + dw + 28 + 8;
+    rrect(cx, py, pw, 38, 19, WHITE);
+    rring(cx, py, pw, 38, 19, 2.5f, hexc(INK));
+    text("Playtime:", 15, 1, cx + 16, midY(py, 38, 15), hexc(INK));
+    rrect(cx + 16 + lw + 10, py + 5, dw + 28, 28, 14, hexc(INK));
+    text(dur(g.mins), 15, 1, cx + 16 + lw + 24, midY(py, 38, 15), WHITE);
+    float bx = cx + pw + 12, bw = 116;
+    shadow(bx, py - 3, bw, 44, 12, 10, 4, .18f);
+    rgrad(bx, py - 3, bw, 44, 12, hexc(0x34d399), hexc(0x10b981), 0);
+    rrect(bx, py + 37, bw, 4, 2, hexc(0x059669, 160));
+    tri(bx + 22, py + 11, bx + 22, py + 27, bx + 35, py + 19, WHITE);
+    text("Play", 18, 1, bx + 44, midY(py - 3, 44, 18), WHITE);
+    btGlyph("A", bx + bw - 33, py + 8.5f, withA(WHITE, .85f));
+    addHit(bx, py - 3, bw, 44, [] { launchGame(detGi); });
+
+    float cy = 232 + oy, cwid = 164;
+    std::string L1[3] = {"Launches", "Average session", "Share of all play"};
+    char share[16];
+    snprintf(share, sizeof(share), "%.1f%%", u.totMins ? 100.f * g.mins / u.totMins : 0.f);
+    std::string V1[3] = {num(g.launches), g.launches ? dur(g.mins / (int)g.launches) : "–", share};
+    for (int i = 0; i < 3; i++) {
+        float x = cx + i * (cwid + 12);
+        card(x, cy, cwid, 70, 12);
+        text(L1[i], 13, 1, x + 16, cy + 14, hexc(MUTE));
+        text(V1[i], 20, 1, x + 16, cy + 34, hexc(INK));
+    }
+    float fy = cy + 86;
+    for (int i = 0; i < 2; i++) {
+        float x = cx + i * 264, w = 252;
+        i64 t = i ? g.last : g.first;
+        card(x, fy, w, 88, 12);
+        icon(i ? "cal" : "home", x + 16, fy + 28, 30);
+        text(i ? "Last played" : "First played", 13, 1, x + 56, fy + 14, hexc(MUTE));
+        text(t ? dShort(t) : "–", 16, 1, x + 56, fy + 34, hexc(INK));
+        text(t ? ago(t) : "", 12, 1, x + 56, fy + 58, hexc(MUTE));
+    }
+    float ly = fy + 102, lwid = 516, lh = 178;
+    card(cx, ly, lwid, lh, 14);
+    int N = (int)u.days.size(), days = 0, tot = 0, mx = 30;
+    std::vector<int> m14(14, 0);
+    for (int i = 0; i < 14; i++) {
+        int di = N - 14 + i;
+        if (di < 0) continue;
+        auto f = u.days[di].per.find(detGi);
+        m14[i] = f == u.days[di].per.end() ? 0 : f->second;
+        if (m14[i]) { days++; tot += m14[i]; }
+        mx = std::max(mx, m14[i]);
+    }
+    text("Last 14 days · " + std::to_string(days) + (days == 1 ? " day, " : " days, ") + dur(tot) + (days ? "" : "  " + EMO.at("sleep")), 12, 1, cx + 20, ly + 18, hexc(MUTE));
+    static const char* WL[7] = {"S", "M", "T", "W", "T", "F", "S"};
+    for (int i = 0; i < 14; i++) {
+        float x = cx + 34 + i * 34.5f, base = ly + lh - 40;
+        if (m14[i]) { float r = 5 + 13 * std::sqrt((float)m14[i] / mx); circle(x, base - r, r, g.col); }
+        else circle(x, base - 4, 3.5f, hexc(0xd6dbe2));
+        int di = N - 14 + i;
+        if (di >= 0) text(WL[tmL(u.days[di].t).tm_wday], 11, 1, x, base + 10, hexc(MUTE), 1);
+    }
+
+    float rx = 898, rw = 328, ry = 88 + oy;
+    card(rx, ry, rw, 194, 14);
+    text("Ranking", 13, 1, rx + 20, ry + 20, hexc(MUTE));
+    for (int row = 0; row < 2; row++) {
+        float yy = ry + 50 + row * 70;
+        int r = row ? weekRankOf(detGi) : rank;
+        if (r && r <= 3) medal(row ? "week" : "total", r, rx + 20, yy, 48, std::sin(gT * 3.2f) * 4);
+        else {
+            circle(rx + 44, yy + 24, 26, WHITE);
+            rring(rx + 18, yy - 2, 52, 52, 26, 3, hexc(0xe3e7ec));
+            text(r ? "#" + std::to_string(r) : "—", 16, 1, rx + 44, yy + 24 - lineH(16, 1) * .5f, hexc(r ? MUTE : 0xc3c9d1), 1);
+        }
+        if (row == 0) {
+            text("#" + std::to_string(rank) + " of " + std::to_string(u.games.size()), 17, 1, rx + 96, yy + 4, hexc(INK));
+            text("all time", 12, 1, rx + 96, yy + 28, hexc(MUTE));
+        } else if (r) {
+            text("#" + std::to_string(r) + " this week", 17, 1, rx + 96, yy + 4, hexc(INK));
+            text("by play time", 12, 1, rx + 96, yy + 28, hexc(MUTE));
+        } else {
+            text("Not played this week", 17, 1, rx + 96, yy + 4, hexc(INK));
+            text(EMO.at("sleep"), 12, 1, rx + 96, yy + 28, hexc(MUTE));
+        }
+    }
+    float my = ry + 212, mh = 256;
+    card(rx, my, rw, mh, 14);
+    text("Play by month", 13, 1, rx + 20, my + 20, hexc(MUTE));
+    struct tm nt = tmL(gToday);
+    std::vector<int> mm(12, 0);
+    int bestDay = 0, played = 0;
+    i64 bestDayT = 0;
+    for (auto& d : u.days) {
+        auto f = d.per.find(detGi);
+        if (f == d.per.end()) continue;
+        played++;
+        if (f->second > bestDay) { bestDay = f->second; bestDayT = d.t; }
+        struct tm t = tmL(d.t);
+        int back = (nt.tm_year - t.tm_year) * 12 + nt.tm_mon - t.tm_mon;
+        if (back >= 0 && back < 12) mm[11 - back] += f->second;
+    }
+    int mmx = 1, bm = 0;
+    for (int i = 0; i < 12; i++) { mmx = std::max(mmx, mm[i]); if (mm[i] > mm[bm]) bm = i; }
+    static const char* ML[12] = {"J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"};
+    for (int i = 0; i < 12; i++) {
+        float bh = 120.f * mm[i] / mmx, x = rx + 20 + i * 24.3f, base = my + 176;
+        rrect(x, base - std::max(3.f, bh), 18, std::max(3.f, bh), 4, mm[i] ? mixc(g.col, WHITE, i == 11 ? 0 : .2f) : hexc(0xe3e7ec));
+        int mon = (nt.tm_mon - 11 + i + 24) % 12;
+        text(ML[mon], 11, 1, x + 9, base + 6, hexc(MUTE), 1);
+    }
+    static const char* MN[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    int bmon = (nt.tm_mon - 11 + bm + 24) % 12;
+    std::string F[3] = {mm[bm] ? std::string(MN[bmon]) : "–", bestDay ? dShort(bestDayT) : "–", num(played)};
+    std::string FL[3] = {"Best month", "Best day", "Days played"};
+    for (int i = 0; i < 3; i++) {
+        float x = rx + 20 + i * 104;
+        text(FL[i], 12, 1, x, my + 208, hexc(MUTE));
+        text(F[i], 14, 1, x, my + 226, hexc(INK), 0, 100);
+    }
+
+    std::vector<std::pair<std::string, std::string>> H = {{"A", "Play"}, {"B", "Back"}, {"▲▼", "Games"}, {"X", "Export"}, {"+", "Exit"}};
+    float hw = 32;
+    for (auto& h : H) hw += 27 + textW(h.second, 14, 1) + 18;
+    float hx = 1252 - hw + 18, hy = 658;
+    shadow(1252 - hw, hy, hw, 44, 18, 14, 4, .06f);
+    rrect(1252 - hw, hy, hw, 44, 18, withA(WHITE, .85f));
+    rring(1252 - hw, hy, hw, 44, 18, 2, WHITE);
+    for (auto& h : H) {
+        float iw = hintItem(h.first, h.second, hx, hy + 11.5f, hexc(INK));
+        std::string kk = h.first;
+        addHit(hx, hy, iw, 44, [kk] { detPress(kk == "A" ? B_A : kk == "B" ? B_B : kk == "X" ? B_X : kk == "+" ? B_PLUS : B_DOWN); });
+        hx += iw + 18;
+    }
+    gAlpha = sa;
+}
+
+// =================================================================== user picker
+static Anim pickIn;
+static const char* PEMO[6] = {"hi", "bye", "cozy", "yay", "fire", "proud"};
+void openPick() { S.pick = true; S.pickSel = gUi; pickIn.t = 1; requestBlur(); }
+void pickPress(int b) {
+    int n = (int)gUsers.size();
+    if (b == B_LEFT && S.pickSel > 0) S.pickSel--;
+    else if (b == B_RIGHT && S.pickSel < n - 1) S.pickSel++;
+    else if (b == B_B && gUsers.size() > 0) { S.pick = false; pickIn.t = 0; }
+    else if (b == B_A) {
+        bool changed = gUi != S.pickSel;
+        gUi = S.pickSel;
+        S.pick = false;
+        pickIn.t = 0;
+        if (changed) {
+            S.of = 0; S.rk = 0; S.rb = -1; S.cd = -1; S.det = false;
+            setView(S.view);
+            toast("Hi, " + U().name + "! " + EMO.at("hi"));
+        }
+    }
+}
+void pickDraw(float dt) {
+    pickIn.step(dt, 11);
+    if (pickIn.v < .01f) return;
+    float k = clampf(pickIn.v, 0, 1), sa = gAlpha;
+    gAlpha = k;
+    // the blur is a frozen snapshot from when the picker opened, not live. nobody can tell, and its way cheaper
+    if (gBlurTex) {
+        img(gBlurTex, 0, 0, 1280, 720);
+        rrect(0, 0, 1280, 720, 0, withA(hexc(0xf3f4f8), .45f));
+    } else rrect(0, 0, 1280, 720, 0, withA(hexc(0xf3f4f8), .93f));
+    text("Who's checking in?", 36, 1, 640, 178, hexc(INK), 1);
+    text(EMO.at("hi"), 17, 1, 640, 236, hexc(MUTE), 1);
+    int n = (int)gUsers.size();
+    float sp = 240, x0 = 640 - (n - 1) * sp / 2;
+    for (int i = 0; i < n; i++) {
+        User& u = gUsers[i];
+        bool sel = i == S.pickSel;
+        float cx = x0 + i * sp, cy = 364 - (sel ? 3 : 0);
+        shadow(cx - 56, cy - 56, 112, 112, 56, 14, 6, .16f);
+        if (u.avatar) img(u.avatar, cx - 56, cy - 56, 112, 112, sel ? 1 : .85f);
+        else {
+            circle(cx, cy, 56, mixc(u.col, WHITE, sel ? 0 : .25f));
+            text(u.name.substr(0, 1), 46, 1, cx, cy - lineH(46, 1) * .5f, WHITE, 1);
+        }
+        rring(cx - 56, cy - 56, 112, 112, 56, 4, WHITE);
+        if (sel) focusRing(cx - 56, cy - 56, 112, 112, 56, 6);
+        text(u.name, 20, 1, cx, cy + 74, hexc(sel ? INK : MUTE), 1, 220);
+        text(dur(u.totMins) + " played", 13, 1, cx, cy + 104, hexc(MUTE), 1);
+        text(EMO.at(PEMO[i % 6]), 14, 1, cx, cy + 128, hexc(MUTE), 1);
+        int idx = i;
+        addHit(cx - 100, cy - 70, 200, 220, [idx] { S.pickSel = idx; pickPress(B_A); });
+    }
+    float hw = 0;
+    std::vector<std::pair<std::string, std::string>> H = {{"◀▶", "Choose"}, {"A", "Select"}, {"B", "Cancel"}};
+    for (auto& h : H) hw += 27 + textW(h.second, 14, 1) + 22;
+    float hx = 640 - hw / 2;
+    for (auto& h : H) hx += hintItem(h.first, h.second, hx, 640, hexc(INK)) + 22;
+    gAlpha = sa;
+}
+
+// =================================================================== launch
+static float launchT = -1;
+static int launchGi = 0;
+void launchGame(int gi) {
+    if (!platCanLaunch()) {
+        toast("To start games, open Activity Log by holding R on a game " + EMO.at("hi"));
+        return;
+    }
+    launchGi = gi;
+    launchT = 0;
+    S.launching = true;
+    sfxOnce(SFX_PLAY);
+}
+void launchDraw(float dt) {
+    if (launchT < 0) return;
+    launchT += dt;
+    User& u = U();
+    Game& g = u.games[launchGi];
+    float k = easeOut(launchT / .35f), sa = gAlpha;
+    gAlpha = k;
+    rrect(0, 0, 1280, 720, 0, hexc(0xf6f7fb));
+    glow(640, 320, 420, withA(g.col, .35f));
+    float s = 220 * (.85f + .15f * easeOut(launchT / .6f));
+    framed(g.icon, g.col, g.ini, 640 - s / 2, 250 - s / 2, s, s, 18, 6);
+    text(g.name, 32, 1, 640, 390, hexc(INK), 1, 900);
+    text(launchT < 1.5f ? EMO.at("fire") + " Starting…" : EMO.at("yay") + " Have fun!", 17, 1, 640, 440, hexc(MUTE), 1);
+    rrect(530, 484, 220, 8, 4, hexc(0xe3e7ec));
+    rgrad(530, 484, 220 * easeOut(clampf((launchT - .2f) / 1.3f, 0, 1)), 8, 4, hexc(0x34d399), hexc(0x22d3ee), 2);
+    gAlpha = sa;
+    if (launchT > 1.8f && S.launching) {
+        S.launching = false;
+        if (platLaunch(g.id)) quitApp();
+        else { launchT = -1; toast("Couldn't start the game " + EMO.at("none")); }
+    }
+}
