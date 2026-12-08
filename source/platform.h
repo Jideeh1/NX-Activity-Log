@@ -43,10 +43,11 @@ i64 platNow();
 int platBattery(bool* charging);
 
 bool platCanLaunch();
-bool platLaunch(u64v appId);
+bool platLaunch(u64v appId, int user);   // user = index into what platLoadUsers gave back
 
 TTF_Font* platFont(int kind, int pt);
 std::vector<TTF_Font*> platFallbackFonts(int pt);
+void platFontsExit();                    // before TTF_Quit, or exit() trips over font files on a romfs thats already gone
 
 SDL_Surface* platLoadAsset(const char* rel);
 std::string platWriteText(const std::string& fileName, const std::string& text);

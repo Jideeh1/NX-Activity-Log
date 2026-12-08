@@ -77,21 +77,24 @@ void detDraw(float dt) {
     text(u.name + "'s play sheet" + (rank == 1 ? "  " + EMO.at("crown") : ""), 13, 1, cx, y, hexc(MUTE));
     text(g.name, 40, 1, cx, y + 16, hexc(INK), 0, 520);
     float py = y + 82;
-    float lw = textW("Playtime:", 15, 1), dw = textW(dur(g.mins), 15, 1);
-    float pw = 16 + lw + 12 + dw + 28 + 8;
+    float lw = textW("Playtime:", 15, 1), dw = textW(dur(g.mins), 15, 1), tw = dw + 28;
+    float pw = 16 + lw + 12 + tw + 5;
     rrect(cx, py, pw, 38, 19, WHITE);
     rring(cx, py, pw, 38, 19, 2.5f, hexc(INK));
     text("Playtime:", 15, 1, cx + 16, midY(py, 38, 15), hexc(INK));
-    rrect(cx + 16 + lw + 10, py + 5, dw + 28, 28, 14, hexc(INK));
-    text(dur(g.mins), 15, 1, cx + 16 + lw + 24, midY(py, 38, 15), WHITE);
-    float bx = cx + pw + 12, bw = 116;
-    shadow(bx, py - 3, bw, 44, 12, 10, 4, .18f);
-    rgrad(bx, py - 3, bw, 44, 12, hexc(0x34d399), hexc(0x10b981), 0);
-    rrect(bx, py + 37, bw, 4, 2, hexc(0x059669, 160));
-    tri(bx + 22, py + 11, bx + 22, py + 27, bx + 35, py + 19, WHITE);
-    text("Play", 18, 1, bx + 44, midY(py - 3, 44, 18), WHITE);
-    btGlyph("A", bx + bw - 33, py + 8.5f, withA(WHITE, .85f));
-    addHit(bx, py - 3, bw, 44, [] { launchGame(detGi); });
+    // tag hugs the right edge w/ the same 5px gap top, bottom n right. floating in the middle looked off
+    float tx = cx + pw - 5 - tw;
+    rrect(tx, py + 5, tw, 28, 14, hexc(INK));
+    text(dur(g.mins), 15, 1, tx + 14, midY(py, 38, 15), WHITE);
+    float plw = textW("Play", 17, 1), bh = 38, bw = 18 + 13 + 9 + plw + 12 + 21 + 9;
+    float bx = cx + pw + 12, bmid = py + bh / 2;
+    shadow(bx, py, bw, bh, 19, 10, 4, .2f);
+    rgrad(bx, py, bw, bh, 19, hexc(0x34d399), hexc(0x10b981), 0);
+    rring(bx, py, bw, bh, 19, 2, withA(WHITE, .35f));
+    tri(bx + 18, bmid - 7, bx + 18, bmid + 7, bx + 31, bmid, WHITE);
+    text("Play", 17, 1, bx + 40, midY(py, bh, 17), WHITE);
+    btGlyph("A", bx + bw - 30, bmid - 10.5f, withA(WHITE, .9f));
+    addHit(bx, py, bw, bh, [] { launchGame(detGi); });
 
     float cy = 232 + oy, cwid = 164;
     std::string L1[3] = {"Launches", "Average session", "Share of all play"};
@@ -212,7 +215,18 @@ void detDraw(float dt) {
 
 // =================================================================== user picker
 static Anim pickIn;
-static const char* PEMO[6] = {"hi", "bye", "cozy", "yay", "fire", "proud"};
+static const char* PEMO[6] = {"(=^･ω･^=)", "(っ˘ω˘ς)", "ヽ(＾▽＾)ノ", "(｡･ω･)ﾉﾞ", "(≧▽≦)", "(*￣▽￣)ﾉ"};
+
+// white halo + a soft drop shadow so text still reads on top of the blurry background
+static void softText(const std::string& s, int pt, float x, float y, Col c, int align, float maxW = 0) {
+    float sa = gAlpha;
+    gAlpha = sa * .16f;
+    text(s, pt, 1, x, y + 3, hexc(0x1f2330), align, maxW);
+    gAlpha = sa * .55f;
+    for (int i = 0; i < 8; i++) text(s, pt, 1, x + std::cos(i * .785f) * 2, y + std::sin(i * .785f) * 2, WHITE, align, maxW);
+    gAlpha = sa;
+    text(s, pt, 1, x, y, c, align, maxW);
+}
 void openPick() { S.pick = true; S.pickSel = gUi; pickIn.t = 1; requestBlur(); }
 void pickPress(int b) {
     int n = (int)gUsers.size();
@@ -241,8 +255,8 @@ void pickDraw(float dt) {
         img(gBlurTex, 0, 0, 1280, 720);
         rrect(0, 0, 1280, 720, 0, withA(hexc(0xf3f4f8), .45f));
     } else rrect(0, 0, 1280, 720, 0, withA(hexc(0xf3f4f8), .93f));
-    text("Who's checking in?", 36, 1, 640, 178, hexc(INK), 1);
-    text(EMO.at("hi"), 17, 1, 640, 236, hexc(MUTE), 1);
+    softText("Who's checking in?", 36, 640, 178, hexc(INK), 1);
+    softText(EMO.at("hi"), 17, 640, 236, hexc(MUTE), 1);
     int n = (int)gUsers.size();
     float sp = 240, x0 = 640 - (n - 1) * sp / 2;
     for (int i = 0; i < n; i++) {
@@ -257,9 +271,9 @@ void pickDraw(float dt) {
         }
         rring(cx - 56, cy - 56, 112, 112, 56, 4, WHITE);
         if (sel) focusRing(cx - 56, cy - 56, 112, 112, 56, 6);
-        text(u.name, 20, 1, cx, cy + 74, hexc(sel ? INK : MUTE), 1, 220);
-        text(dur(u.totMins) + " played", 13, 1, cx, cy + 104, hexc(MUTE), 1);
-        text(EMO.at(PEMO[i % 6]), 14, 1, cx, cy + 128, hexc(MUTE), 1);
+        softText(u.name, 20, cx, cy + 74, hexc(sel ? INK : MUTE), 1, 220);
+        softText(dur(u.totMins) + " played", 13, cx, cy + 104, hexc(MUTE), 1);
+        softText(PEMO[i % 6], 14, cx, cy + 128, hexc(MUTE), 1);
         int idx = i;
         addHit(cx - 100, cy - 70, 200, 220, [idx] { S.pickSel = idx; pickPress(B_A); });
     }
@@ -267,6 +281,9 @@ void pickDraw(float dt) {
     std::vector<std::pair<std::string, std::string>> H = {{"◀▶", "Choose"}, {"A", "Select"}, {"B", "Cancel"}};
     for (auto& h : H) hw += 27 + textW(h.second, 14, 1) + 22;
     float hx = 640 - hw / 2;
+    shadow(hx - 20, 628, hw + 18, 46, 23, 14, 4, .08f);
+    rrect(hx - 20, 628, hw + 18, 46, 23, withA(WHITE, .85f));
+    rring(hx - 20, 628, hw + 18, 46, 23, 2, WHITE);
     for (auto& h : H) hx += hintItem(h.first, h.second, hx, 640, hexc(INK)) + 22;
     gAlpha = sa;
 }
@@ -276,7 +293,7 @@ static float launchT = -1;
 static int launchGi = 0;
 void launchGame(int gi) {
     if (!platCanLaunch()) {
-        toast("To start games, open Activity Log by holding R on a game " + EMO.at("hi"));
+        toast("Starting games from here needs firmware 11.0.0 or newer " + EMO.at("none"));
         return;
     }
     launchGi = gi;
@@ -302,7 +319,7 @@ void launchDraw(float dt) {
     gAlpha = sa;
     if (launchT > 1.8f && S.launching) {
         S.launching = false;
-        if (platLaunch(g.id)) quitApp();
+        if (platLaunch(g.id, gUi)) quitApp();
         else { launchT = -1; toast("Couldn't start the game " + EMO.at("none")); }
     }
 }

@@ -23,7 +23,8 @@ int platUtcOffset() { return 8 * 3600; }
 i64 platNow() { return g_now; }
 int platBattery(bool* c) { if (c) *c = false; return 76; }
 bool platCanLaunch() { return true; }
-bool platLaunch(u64v) { return true; }
+bool platLaunch(u64v, int) { return true; }
+void platFontsExit() {}
 void platSfxInit() {}
 void platSfx(int) {}
 void platSfxExit() {}

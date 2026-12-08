@@ -1,4 +1,3 @@
-# build leftovers. make spits these out every time, no need to commit em
 build/
 *.nro
 *.nacp
@@ -7,24 +6,14 @@ build/
 *.lst
 *.o
 *.d
-
-# python cache from tools/
 __pycache__/
 *.pyc
-
-# os + editor junk
 .DS_Store
 Thumbs.db
 desktop.ini
 .vscode/
 .idea/
 *.swp
-
-# claude code's local stuff
 .claude/
-
-# the og text-only version, not built anymore
 old/
-
-# html mockups for deciding ui stuff, not part of the app itself
 mockups/

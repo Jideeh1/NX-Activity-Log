@@ -21,9 +21,10 @@ SDL_Texture* gBlurTex = nullptr;
 static bool gQuit = false;
 
 const std::map<std::string, std::string> EMO = {
-    {"none", "(｡•́︿•̀｡)"}, {"sleep", "(－_－) zzZ"}, {"yay", "(ﾉ◕ヮ◕)ﾉ*:･ﾟ✧"}, {"fire", "(ง •̀_•́)ง"},
-    {"saved", "(•̀ᴗ•́)و ✧"}, {"hi", "(・ω・)ノ"}, {"crown", "♛(｀・ω・´)"}, {"wow", "(⊙_⊙)"}, {"cozy", "(￣ω￣)"},
-    {"proud", "(๑•̀ㅂ•́)و✧"}, {"bye", "(￣▽￣)ノ"}, {"streak", "(ง •̀_•́)ง"}};
+    // only chars the console fonts actually have. no combining accents, no thai, those came out w/ weird gaps
+    {"none", "(´・ω・`)"}, {"sleep", "(－ω－) zzZ"}, {"yay", "ヽ(＾▽＾)ノ"}, {"fire", "(ﾉ>ω<)ﾉ"},
+    {"saved", "(*^▽^*)✧"}, {"hi", "(｡･ω･)ﾉﾞ"}, {"crown", "♛(=^･ω･^=)"}, {"wow", "(°ロ°)"}, {"cozy", "(っ˘ω˘ς)"},
+    {"proud", "(≧▽≦)"}, {"bye", "(*￣▽￣)ﾉ"}, {"streak", "(ﾉ≧∀≦)ﾉ"}};
 
 // ================================================================== helpers
 static const char* MON[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
@@ -791,6 +792,7 @@ int main(int, char**) {
 #ifdef __SWITCH__
     SDL_DestroyWindow(win);
 #endif
+    platFontsExit();
     TTF_Quit();
     IMG_Quit();
     SDL_Quit();

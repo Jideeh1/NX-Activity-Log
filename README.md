@@ -40,7 +40,7 @@ with these names before running `make`:
 | `romfs/sfx/select.mp3` | you open, confirm or toggle something | https://pixabay.com/sound-effects/film-special-effects-soft-interface-click-126517/ |
 | `romfs/sfx/play.mp3` | you press Play on a game | https://pixabay.com/sound-effects/film-special-effects-video-game-bonus-323603/ |
 
-If a file is missing the app runs silently for that sound.
+`.wav` and `.ogg` work too (for example `romfs/sfx/hover.wav`). If a file is missing the app runs silently for that sound.
 
 ## Music
 
@@ -74,8 +74,8 @@ Without them the app uses the console's own font.
 ## Run
 
 1. Copy `activity-log.nro` to `/switch/` on the SD card.
-2. Open the Homebrew Menu by starting a game you own while holding **R**, then open Activity Log.
-   (Opened from the Album the app still works, but the Play button can't start games.)
+2. Open the Homebrew Menu (from the Album is fine) and open Activity Log.
+   The Play button starts games on firmware 11.0.0 or newer, wherever you opened the app from.
 
 ## Controls
 

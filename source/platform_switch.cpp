@@ -5,6 +5,7 @@
 #include <SDL_image.h>
 #include <SDL_mixer.h>
 #include <zlib.h>
+#include <mpg123.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -84,16 +85,28 @@ int platBattery(bool* charging) {
     return pct;
 }
 
-bool platCanLaunch() {
+static std::vector<AccountUid> g_uids;
+
+static bool isApp() {
     AppletType t = appletGetAppletType();
     return t == AppletType_Application || t == AppletType_SystemApplication;
 }
 
-bool platLaunch(u64v appId) { return R_SUCCEEDED(appletRequestLaunchApplication(appId, NULL)); }
+// opened from the album we're a library applet, which cant start games itself. but on 11.0.0+ we can ask
+// the home menu to do it for us thru the general channel. so no more holding R on a game, yey
+bool platCanLaunch() { return isApp() || hosversionAtLeast(11, 0, 0); }
+
+bool platLaunch(u64v appId, int user) {
+    if (isApp()) return R_SUCCEEDED(appletRequestLaunchApplication(appId, NULL));
+    AccountUid uid = {};
+    if (user >= 0 && user < (int)g_uids.size()) uid = g_uids[user];
+    return R_SUCCEEDED(libappletRequestToLaunchApplication(appId, uid, NULL, 0, 0));
+}
 
 // ------------------------------------------------------------------ fonts
 
 static std::map<int, TTF_Font*> g_fonts;
+static std::map<int, std::vector<TTF_Font*>> g_fallback;
 
 static TTF_Font* sharedFont(PlSharedFontType type, int pt) {
     if (!g_pl) return nullptr;
@@ -118,7 +131,7 @@ TTF_Font* platFont(int kind, int pt) {
 }
 
 std::vector<TTF_Font*> platFallbackFonts(int pt) {
-    static std::map<int, std::vector<TTF_Font*>> cache;
+    auto& cache = g_fallback;
     auto it = cache.find(pt);
     if (it != cache.end()) return it->second;
     std::vector<TTF_Font*> v;
@@ -128,6 +141,15 @@ std::vector<TTF_Font*> platFallbackFonts(int pt) {
     if (TTF_Font* f = sharedFont(PlSharedFontType_ChineseSimplified, pt)) v.push_back(f);
     cache[pt] = v;
     return v;
+}
+
+// this was THE quit crash: ttf keeps the romfs font files open, romfsExit pulls the rug, then exit() tries
+// to flush them and boom, data abort. close em ourselves while everything still exists
+void platFontsExit() {
+    for (auto& f : g_fonts) if (f.second) TTF_CloseFont(f.second);
+    for (auto& v : g_fallback) for (TTF_Font* f : v.second) if (f) TTF_CloseFont(f);
+    g_fonts.clear();
+    g_fallback.clear();
 }
 
 SDL_Surface* platLoadAsset(const char* rel) {
@@ -162,15 +184,73 @@ std::string platReadText(const std::string& fileName) {
 static bool g_audio = false, g_sfxMuted = false;
 static Mix_Chunk* g_chunk[3] = {nullptr, nullptr, nullptr};
 
+static bool exists(const std::string& p) {
+    struct stat st;
+    return stat(p.c_str(), &st) == 0;
+}
+
+// mixer 2.0.4 only takes wav/ogg as a chunk, NOT mp3. so we decode the mp3 ourselves w/ mpg123 (already
+// linked for the music anyway) and hand the mixer raw pcm in whatever format the device runs at
+static Mix_Chunk* mp3Chunk(const std::string& path) {
+    mpg123_init();
+    int err = 0;
+    mpg123_handle* h = mpg123_new(NULL, &err);
+    if (!h) return nullptr;
+    long rate = 0;
+    int ch = 0, enc = 0;
+    std::vector<Uint8> pcm;
+    if (mpg123_open(h, path.c_str()) == MPG123_OK && mpg123_getformat(h, &rate, &ch, &enc) == MPG123_OK) {
+        mpg123_format_none(h);
+        mpg123_format(h, rate, ch, MPG123_ENC_SIGNED_16);
+        unsigned char buf[16384];
+        for (;;) {
+            size_t got = 0;
+            int r = mpg123_read(h, buf, sizeof(buf), &got);
+            pcm.insert(pcm.end(), buf, buf + got);
+            if (r != MPG123_OK && r != MPG123_NEW_FORMAT) break;
+        }
+        mpg123_close(h);
+    }
+    mpg123_delete(h);
+    if (pcm.empty() || rate <= 0 || ch <= 0) return nullptr;
+
+    int frq = 0, chn = 0;
+    Uint16 fmt = 0;
+    Mix_QuerySpec(&frq, &fmt, &chn);
+    SDL_AudioCVT cvt;
+    if (SDL_BuildAudioCVT(&cvt, AUDIO_S16SYS, (Uint8)ch, (int)rate, fmt, (Uint8)chn, frq) < 0) return nullptr;
+    cvt.len = (int)pcm.size();
+    cvt.buf = (Uint8*)SDL_malloc((size_t)cvt.len * cvt.len_mult);
+    if (!cvt.buf) return nullptr;
+    memcpy(cvt.buf, pcm.data(), pcm.size());
+    if (cvt.needed) SDL_ConvertAudio(&cvt);
+    else cvt.len_cvt = cvt.len;
+    Mix_Chunk* c = Mix_QuickLoad_RAW(cvt.buf, (Uint32)cvt.len_cvt);
+    if (!c) { SDL_free(cvt.buf); return nullptr; }
+    c->allocated = 1;   // so Mix_FreeChunk frees our buffer too
+    return c;
+}
+
+static Mix_Chunk* loadSfx(const char* name) {
+    std::string base = std::string("romfs:/sfx/") + name;
+    for (const char* ext : {".wav", ".ogg"})
+        if (exists(base + ext))
+            if (Mix_Chunk* c = Mix_LoadWAV((base + ext).c_str())) return c;
+    if (exists(base + ".mp3")) {
+        if (Mix_Chunk* c = mp3Chunk(base + ".mp3")) return c;
+        return Mix_LoadWAV((base + ".mp3").c_str());
+    }
+    return nullptr;
+}
+
 void platSfxInit() {
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) return;
     Mix_Init(MIX_INIT_MP3);
     if (Mix_OpenAudio(48000, AUDIO_S16SYS, 2, 1024) != 0) return;
     g_audio = true;
     Mix_AllocateChannels(8);
-    static const char* files[3] = {"romfs:/sfx/hover.mp3", "romfs:/sfx/select.mp3", "romfs:/sfx/play.mp3"};
-    // the music stream is taken by the bg music now, so sfx HAVE to load as chunks. if one doesnt, that sound just stays quiet
-    for (int i = 0; i < 3; i++) g_chunk[i] = Mix_LoadWAV(files[i]);
+    static const char* names[3] = {"hover", "select", "play"};
+    for (int i = 0; i < 3; i++) g_chunk[i] = loadSfx(names[i]);
     Mix_Volume(0, MIX_MAX_VOLUME * 6 / 10);
 }
 
@@ -465,6 +545,7 @@ std::vector<RawUser> platLoadUsers(const std::function<void(float)>& progress) {
     if (R_FAILED(accountListAllUsers(uids, ACC_USER_LIST_SIZE, &total))) return users;
     progress(0.05f);
 
+    g_uids.assign(uids, uids + std::max<s32>(0, total));
     std::vector<App> apps = loadApps(progress);
     auto sessions = loadSessions(progress);
 
