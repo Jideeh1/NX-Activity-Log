@@ -16,7 +16,7 @@ Source: https://github.com/Jideeh1/NX-Activity-Log
 
    ```
    pacman -Syu
-   pacman -S switch-dev switch-sdl2 switch-sdl2_ttf switch-sdl2_image switch-sdl2_mixer
+   pacman -S switch-dev switch-sdl2 switch-sdl2_ttf switch-sdl2_image switch-sdl2_mixer switch-curl
    ```
 3. In MSYS2, go to this folder and build:
 
@@ -52,7 +52,7 @@ The songs in this repo come from [KHInsider](https://downloads.khinsider.com). T
 - A song only starts once it has loaded, and it fades in.
 - A small now-playing pill sits next to the dock. Press **ZR** (or tap it) to open the player bar, which has
   previous / play / next, loop (all songs, this song, off), volume, the song list, and Music and SFX on/off toggles.
-- Mutes, volume, loop and the last song are saved to `/switch/activity-log/settings.txt` on the SD card.
+- Mutes, volume, loop, the last song and list/grid view are saved to `/switch/activity-log/settings.txt` on the SD card.
 
 ## Fonts
 
@@ -76,6 +76,13 @@ Without them the app uses the console's own font.
 1. Copy `activity-log.nro` to `/switch/` on the SD card.
 2. Open the Homebrew Menu (from the Album is fine) and open Activity Log.
    The Play button starts games on firmware 11.0.0 or newer, wherever you opened the app from.
+
+## Updates
+
+On launch the app checks the latest release on GitHub. If there's a newer version with an `.nro` attached,
+it asks whether to update. The new file downloads to `/switch/activity-log/update.nro` and replaces the app
+when it closes. Releases need a tag like `v1.2.0` and the `.nro` attached as an asset. The version the app compares
+against is `APP_VERSION` in the `Makefile`.
 
 ## Controls
 

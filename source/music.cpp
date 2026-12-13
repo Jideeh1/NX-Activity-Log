@@ -31,10 +31,10 @@ static float gVolPop = -1;        // >0 = volume bubble showing (counts down)
 enum { F_PREV, F_PLAY, F_NEXT, F_LOOP, F_VOL, F_LIST, F_MUS, F_SFX, F_N };
 
 // ------------------------------------------------------------------ prefs
-static void savePrefs() {
+void savePrefs() {
     std::ostringstream o;
     o << "music_muted=" << P.musicMuted << "\nsfx_muted=" << P.sfxMuted << "\nvolume=" << P.vol << "\nloop="
-      << (P.loop == 1 ? "one" : P.loop == 2 ? "off" : "all") << "\nlast=" << P.last << "\nlaunched=" << P.launched << "\n";
+      << (P.loop == 1 ? "one" : P.loop == 2 ? "off" : "all") << "\nlast=" << P.last << "\nlaunched=" << P.launched << "\ngrid=" << S.grid << "\n";
     platWriteText("settings.txt", o.str());
 }
 static void loadPrefs() {
@@ -51,6 +51,7 @@ static void loadPrefs() {
         else if (k == "loop") P.loop = v == "one" ? 1 : v == "off" ? 2 : 0;
         else if (k == "last") P.last = n;
         else if (k == "launched") P.launched = n;
+        else if (k == "grid") S.grid = n;   // list or grid sticks between launches
     }
 }
 
@@ -203,6 +204,12 @@ static void pickSong(int i) {
 }
 
 bool musicPress(int b) {
+    // L/R = new page, so whatever player stuff is open gets out of the way and the page still changes
+    if ((b == B_L || b == B_R) && (gList || gBar)) {
+        gList = false;
+        closeBar();
+        return false;
+    }
     if (gList) {
         int n = (int)gTr.size();
         if (b == B_UP && gSel > 0) gSel--;

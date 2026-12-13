@@ -197,7 +197,7 @@ static void ovAct() {
 void ovPress(int b) {
     if (b >= B_LEFT && b <= B_DOWN) ovMove(b);
     else if (b == B_A) ovAct();
-    else if (b == B_Y) { S.grid = !S.grid; ovReset(); toast(S.grid ? "Grid view" : "List view"); }
+    else if (b == B_Y) { S.grid = !S.grid; savePrefs(); ovReset(); toast(S.grid ? "Grid view" : "List view"); }
 }
 
 static void tileGame(const OvItem& it, bool sel) {

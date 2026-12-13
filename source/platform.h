@@ -68,7 +68,20 @@ void platMusicPause(bool p);
 bool platMusicEnded();                       // started, and now it's over
 void platMusicVolume(float v);               // 0..1
 
-std::string platReadText(const std::string& fileName);   // same folder platWriteText saves to, "" if missing
+std::string platReadText(const std::string& fileName);
+
+// self update from the github releases. the check runs on its own thread, the ui just polls platUpdateInfo()
+enum { UPD_CHECKING = 0, UPD_NONE, UPD_AVAILABLE, UPD_DOWNLOADING, UPD_READY, UPD_FAILED };
+struct UpdateInfo {
+    int state = UPD_CHECKING;
+    std::string tag, current, notes, err;
+    float progress = 0;
+};
+void platSetSelfPath(const char* argv0);
+void platUpdateCheck(const std::string& repo, const std::string& currentVersion);
+UpdateInfo platUpdateInfo();
+void platUpdateDownload();
+void platUpdateFinish();     // in platExit, swaps the downloaded nro in once nothing reads the old one   // same folder platWriteText saves to, "" if missing
 
 enum Btn { B_A = 0, B_B = 1, B_X = 2, B_Y = 3, B_L = 6, B_R = 7, B_ZL = 8, B_ZR = 9, B_PLUS = 10, B_MINUS = 11,
            B_LEFT = 12, B_UP = 13, B_RIGHT = 14, B_DOWN = 15 };

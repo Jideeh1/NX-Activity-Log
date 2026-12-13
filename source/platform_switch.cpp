@@ -47,6 +47,7 @@ void platExit() {
     if (g_psm) psmExit();
     if (g_pl) plExit();
     if (g_romfs) romfsExit();
+    platUpdateFinish();
 }
 
 bool platRunning() { return appletMainLoop(); }
@@ -477,6 +478,13 @@ static std::vector<std::pair<AccountUid, Session>> loadSessions(const std::funct
     bool active = false;
     Session cur;
     std::vector<AccountUid> curUsers;
+    // sleep mid game -> wake up. pdm logs the power change but the game never gets a fresh "in focus",
+    // so everything after waking used to just vanish (thats where ur missing minutes went). we remember
+    // what was on screen when it slept and pick it back up on the next power event w/ the other value
+    bool napping = false;
+    Session napSes;
+    std::vector<AccountUid> napUsers;
+    u8 napVal = 0;
 
     auto finish = [&](i64 t) {
         if (!active) return;
@@ -512,6 +520,7 @@ static std::vector<std::pair<AccountUid, Session>> loadSessions(const std::funct
                 }
             } else if (e.play_event_type == PdmPlayEventType_Applet) {
                 if (e.event_data.applet.applet_id != 0x01) continue;
+                napping = false;
                 u64 pid = swapWords(e.event_data.applet.program_id);
                 u8 et = e.event_data.applet.event_type;
                 if (et == 0 || et == 2) {
@@ -528,7 +537,24 @@ static std::vector<std::pair<AccountUid, Session>> loadSessions(const std::funct
                     if (et == 1 || et == 5 || et == 6) open.clear();
                 }
             } else if (e.play_event_type == PdmPlayEventType_PowerStateChange) {
+                u8 v = e.event_data.power_state_change.value;
+                if (active) {
+                    napping = true;
+                    napSes = cur;
+                    napUsers = curUsers;
+                    napVal = v;
+                    finish(t);
+                } else if (napping && v != napVal) {
+                    napping = false;
+                    active = true;
+                    cur = Session();
+                    cur.app = napSes.app;
+                    cur.start = t;
+                    curUsers = napUsers;
+                }
+            } else if (e.play_event_type == PdmPlayEventType_Initialize) {
                 finish(t);
+                napping = false;
             }
         }
         idx += got;

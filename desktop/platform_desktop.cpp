@@ -25,6 +25,11 @@ int platBattery(bool* c) { if (c) *c = false; return 76; }
 bool platCanLaunch() { return true; }
 bool platLaunch(u64v, int) { return true; }
 void platFontsExit() {}
+void platSetSelfPath(const char*) {}
+void platUpdateCheck(const std::string&, const std::string&) {}
+UpdateInfo platUpdateInfo() { UpdateInfo i; i.state = UPD_NONE; return i; }
+void platUpdateDownload() {}
+void platUpdateFinish() {}
 void platSfxInit() {}
 void platSfx(int) {}
 void platSfxExit() {}

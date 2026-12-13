@@ -1,4 +1,7 @@
 #pragma once
+#ifndef APP_VERSION_STR
+#define APP_VERSION_STR "dev"   // make passes the real one in from the Makefile
+#endif
 #include "gfx.h"
 #include "platform.h"
 
@@ -125,7 +128,12 @@ void pill(float x, float y, float w, float h, float r = 18);
 void keyChip(const std::string& k, float x, float y);
 
 extern const float MINI_W, MINI_H;
+bool updOpen();
+bool updPress(int b);
+void updDraw(float dt);
+std::vector<long> updSig();
 void musicInit();
+void savePrefs();
 void musicTick(float dt);
 void musicMini(float x, float y);
 void musicBarDraw(float dt);

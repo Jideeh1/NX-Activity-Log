@@ -297,6 +297,8 @@ static std::vector<long> uiSig() {
     std::vector<long> v = {S.view, S.grid, S.of, S.per, S.sort, S.rk, S.rs, S.rb, S.cs, S.cd, S.ab, S.det, S.di, S.pick, S.pickSel, S.bye,
             S.launching, gUi, (long)(gToastT * 1000)};
     auto m = musicSig();
+    auto up = updSig();
+    m.insert(m.end(), up.begin(), up.end());
     v.insert(v.end(), m.begin(), m.end());
     return v;
 }
@@ -443,7 +445,7 @@ static void drawBottom(float dt) {
             bool on = S.grid == (i == 1);
             float bx = sx + 10 + i * bw;
             icon(L[i], bx + 10, 650 - (on ? 1 : 0), 30, on ? 1 : .6f);
-            if (lay) addHit(bx, 640, bw, 60, [i] { if (S.grid != (i == 1)) { S.grid = i == 1; ovReset(); toast(S.grid ? "Grid view" : "List view"); } });
+            if (lay) addHit(bx, 640, bw, 60, [i] { if (S.grid != (i == 1)) { S.grid = i == 1; savePrefs(); ovReset(); toast(S.grid ? "Grid view" : "List view"); } });
         }
         float lcx = sx + 10 + gLayX.v * bw + bw / 2;
         rgrad(lcx - (bw - 24) / 2, 692, bw - 24, 4, 2, hexc(0xc084fc), hexc(0x22d3ee), 2);
@@ -508,6 +510,7 @@ static void drawBoot(float dt) {
         buildUsers(gRaw);
         gRaw.clear();
         musicInit();
+        platUpdateCheck("Jideeh1/NX-Activity-Log", APP_VERSION_STR);
         gBootOut = 0;
         S.boot = false;
         ovReset();
@@ -615,6 +618,7 @@ std::vector<std::pair<std::string, std::string>> viewHints(bool right) {
 // ================================================================== input
 static void pressInner(int b) {
     if (S.bye || S.launching) return;
+    if (updPress(b)) return;
     if (musicPress(b)) return;
     if (S.pick) return pickPress(b);
     if (S.det) return detPress(b);
@@ -697,13 +701,16 @@ static void drawFrame(float dt) {
     musicListDraw(dt);
     if (S.pick) gHitFloor = gHits.size();
     pickDraw(dt);
+    if (updOpen()) gHitFloor = gHits.size();
+    updDraw(dt);
     launchDraw(dt);
     drawToast();
     drawBye(dt);
     if (gBootOut >= 0 && gBootOut < 50) drawBoot(dt);
 }
 
-int main(int, char**) {
+int main(int argc, char** argv) {
+    if (argc > 0) platSetSelfPath(argv[0]);
     if (!platInit()) {
         platExit();
         return 0;

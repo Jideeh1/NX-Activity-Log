@@ -405,14 +405,15 @@ void abPress(int b) {
 
 void abDraw(float) {
     const Link& L = LINKS[S.ab];
-    setTitle("About", "Activity Log v1.1.0");
+    setTitle("About", std::string("Activity Log v") + APP_VERSION_STR);
     setAcc(hexc(L.b));
     float x = VX, y = VY, w = 348, h = VH;
     card(x, y, w, h, 12);
     glow(x + w / 2, y + 10, 200, withA(hexc(0xbfe6ff), .6f));
     img(asset("img/logo.png"), x + w / 2 - 61, y + 22, 122, 122);
     text("Activity Log", 27, 1, x + w / 2, y + 150, hexc(INK), 1);
-    const char* chips[3] = {"v1.1.0", "Homebrew", "NRO"};
+    static const std::string ver = std::string("v") + APP_VERSION_STR;
+    const char* chips[3] = {ver.c_str(), "Homebrew", "NRO"};
     float cw[3], tw = 0;
     for (int i = 0; i < 3; i++) { cw[i] = textW(chips[i], 12, 1) + 20; tw += cw[i] + (i ? 6 : 0); }
     float cx = x + w / 2 - tw / 2;
