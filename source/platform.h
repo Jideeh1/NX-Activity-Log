@@ -52,6 +52,13 @@ void platFontsExit();                    // before TTF_Quit, or exit() trips ove
 SDL_Surface* platLoadAsset(const char* rel);
 std::string platWriteText(const std::string& fileName, const std::string& text);
 
+// album: screenshots of one game. t = local seconds (the album stamps em in console time already).
+// id is the raw CapsAlbumFileId, ui doesnt care whats inside
+struct AlbumShot { i64 t = 0; unsigned char id[32] = {0}; };
+std::vector<AlbumShot> platAlbumList(u64v appId);   // newest first
+SDL_Surface* platAlbumThumb(const AlbumShot& s);     // 320x180, rgba
+SDL_Surface* platAlbumImage(const AlbumShot& s);     // 1280x720, rgba
+
 enum Sfx { SFX_HOVER = 0, SFX_SELECT = 1, SFX_PLAY = 2 };
 void platSfxInit();
 void platSfx(int which);

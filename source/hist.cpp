@@ -1,0 +1,576 @@
+// play history (Y on a game's sheet) + the album page. both are big cards over the blurred sheet
+#include "app.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <map>
+
+static float midY(float y, float h, int pt, int kind = 1) { return y + h / 2 - lineH(pt, kind) * .5f; }
+static void dashH(float x0, float x1, float y, Col c) { for (float x = x0; x < x1; x += 9) rrect(x, y - 1, std::min(5.f, x1 - x), 2, 1, c); }
+static void emptyBox(const std::string& emo, const std::string& msg, float cx, float cy) {
+    text(emo, 26, 1, cx, cy - 34, hexc(MUTE), 1);
+    text(msg, 16, 1, cx, cy + 6, hexc(MUTE), 1);
+}
+static void seg(float cx, float y, const std::vector<std::string>& items, int sel, std::function<void(int)> on) {
+    float pad = 15, w = 8;
+    std::vector<float> ws;
+    for (auto& s : items) { ws.push_back(textW(s, 14, 1) + pad * 2); w += ws.back(); }
+    float x = cx - w / 2;
+    shadow(x, y, w, 44, 14, 12, 3, .05f);
+    rrect(x, y, w, 44, 14, withA(WHITE, .85f));
+    rring(x, y, w, 44, 14, 2, WHITE);
+    float ix = x + 4;
+    for (size_t i = 0; i < items.size(); i++) {
+        bool on2 = (int)i == sel;
+        if (on2) { shadow(ix, y + 4, ws[i], 36, 8, 6, 2, .08f); rrect(ix, y + 4, ws[i], 36, 8, WHITE); rring(ix, y + 4, ws[i], 36, 8, 1.5f, hexc(0xe6e9ef)); }
+        text(items[i], 14, 1, ix + ws[i] / 2, midY(y, 44, 14), hexc(on2 ? INK : MUTE), 1);
+        int k = (int)i;
+        addHit(ix, y, ws[i], 44, [on, k] { on(k); });
+        ix += ws[i];
+    }
+}
+static void backdrop() {
+    if (gBlurTex) {
+        img(gBlurTex, 0, 0, 1280, 720);
+        rrect(0, 0, 1280, 720, 0, withA(hexc(0xf3f4f8), .45f));
+    } else rrect(0, 0, 1280, 720, 0, withA(hexc(0xf3f4f8), .93f));
+}
+std::string plural(int n, const std::string& w) { return std::to_string(n) + " " + w + (n == 1 ? "" : "s"); }
+static const char* MON3[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+static const char* WD3[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+
+// days since 1970 for a y/m/d, no timezone nonsense. howard hinnant's trick, works for any year
+static i64 civil(int y, int m, int d) {
+    y -= m <= 2;
+    i64 era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400), doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (era * 146097 + (i64)doe - 719468) * 86400;
+}
+
+// =================================================================== play history
+struct HBucket { i64 t; int mins = 0, days = 0, sess = 0, a = 1440, z = 0; };
+static std::vector<HBucket> histAll, histRank;
+static std::string histKey;
+static i64 histSelT = -1;
+static Anim histA, histPan, histGrow;
+static const char* HSCALE[4] = {"Days", "Weeks", "Months", "Years"};
+static const char* HSORT[3] = {"Timeline", "Most played", "Least played"};
+static const char* HUNIT[4] = {"day", "week", "month", "year"};
+static const int HVIS[4] = {30, 26, 24, 10};
+
+static i64 bucketOf(i64 t, int s) {
+    struct tm m = tmL(t);
+    if (s == 0) return t;
+    if (s == 1) return t - (i64)((m.tm_wday + 6) % 7) * 86400;
+    if (s == 2) return civil(m.tm_year + 1900, m.tm_mon + 1, 1);
+    return civil(m.tm_year + 1900, 1, 1);
+}
+static i64 bucketNext(i64 t, int s) {
+    if (s < 2) return t + (s ? 7 : 1) * 86400;
+    struct tm m = tmL(t);
+    if (s == 2) return m.tm_mon == 11 ? civil(m.tm_year + 1901, 1, 1) : civil(m.tm_year + 1900, m.tm_mon + 2, 1);
+    return civil(m.tm_year + 1901, 1, 1);
+}
+static std::vector<HBucket>& histList() { return S.ho ? histRank : histAll; }
+
+void openHist(int scale) {
+    S.hist = true;
+    S.ho = 0;
+    histKey.clear();
+    histSelT = -1;
+    histGrow.set(0);
+    requestBlur();
+    if (scale >= 0) S.hs = scale;
+}
+static void histPick(int i) {
+    auto& L = histList();
+    if (L.empty()) return;
+    S.hi = std::max(0, std::min(i, (int)L.size() - 1));
+    histSelT = L[S.hi].t;
+}
+
+static void histBuild() {
+    int gi = detGame();
+    char kb[96];
+    snprintf(kb, sizeof(kb), "%d|%d|%d|%d|%d", gDataGen, gUi, gi, S.hs, S.ho);
+    if (histKey == kb) return;
+    // new game or new range = bars grow back in. just resorting doesnt
+    int oldGi = -1, oldHs = -1;
+    if (!histKey.empty()) { int a, b, c, d, e; if (sscanf(histKey.c_str(), "%d|%d|%d|%d|%d", &a, &b, &c, &d, &e) == 5) { oldGi = c; oldHs = d; } }
+    if (oldGi != gi || oldHs != S.hs) histGrow.set(0);
+    histKey = kb;
+    std::map<i64, HBucket> m;
+    i64 first = -1;
+    for (auto& d : U().days) {
+        auto f = d.per.find(gi);
+        if (f == d.per.end() || !f->second) continue;
+        i64 k = bucketOf(d.t, S.hs);
+        if (first < 0) first = k;
+        HBucket& b = m.emplace(k, HBucket{k}).first->second;
+        b.mins += f->second;
+        b.days++;
+        for (auto& sp : d.spans)
+            if (sp.game == gi) { b.sess++; b.a = std::min(b.a, sp.a); b.z = std::max(b.z, sp.b); }
+    }
+    // empty ones stay in so breaks show up as gaps instead of getting squished out
+    histAll.clear();
+    if (first >= 0)
+        for (i64 t = first, end = bucketOf(gToday, S.hs); t <= end; t = bucketNext(t, S.hs)) {
+            auto f = m.find(t);
+            histAll.push_back(f != m.end() ? f->second : HBucket{t});
+        }
+    histRank.clear();
+    for (auto& b : histAll) if (b.mins) histRank.push_back(b);
+    std::stable_sort(histRank.begin(), histRank.end(), [](const HBucket& a, const HBucket& b) {
+        if (a.mins != b.mins) return S.ho == 2 ? a.mins < b.mins : a.mins > b.mins;
+        return a.t > b.t;
+    });
+    // whatever time u were looking at stays picked, even when u zoom out to months n back
+    auto& L = histList();
+    i64 want = histSelT < 0 ? -1 : bucketOf(histSelT, S.hs);
+    int i = -1;
+    if (want >= 0) for (int j = 0; j < (int)L.size(); j++) if (L[j].t == want) { i = j; break; }
+    if (i < 0) {
+        if (S.ho) i = 0;
+        else if (want < 0) { i = (int)L.size() - 1; while (i > 0 && !L[i].mins) i--; }
+        else { i = 0; for (int j = 0; j < (int)L.size(); j++) if (L[j].t <= want) i = j; }
+    }
+    S.hi = std::max(0, std::min(i, std::max(0, (int)L.size() - 1)));
+    int V = HVIS[S.hs];
+    histPan.set(clampf(S.ho ? S.hi - 1 : S.hi - V + 3, 0, std::max(0, (int)L.size() - V)));
+}
+
+static std::string histLabel(const HBucket& b) {
+    if (S.hs == 0) return dLong(b.t);
+    if (S.hs == 1) return "Week of " + dShort(b.t);
+    if (S.hs == 2) return monthYear(b.t);
+    return std::to_string(tmL(b.t).tm_year + 1900);
+}
+static std::string histSub(const HBucket& b) {
+    if (!b.mins) return "Not played";
+    if (S.hs == 0) return plural(b.sess, "session") + " · " + hm(b.a) + "–" + hm(b.z);
+    return plural(b.days, "day") + " played · " + plural(b.sess, "session");
+}
+
+// A on a bar = go look at that exact time in the calendar, zoomed to match
+static void histToCal() {
+    auto& L = histList();
+    if (L.empty()) return;
+    i64 t = L[S.hi].t;
+    int hs = S.hs;
+    int di = std::max(0, std::min(dayIndex(t), (int)U().days.size() - 1));
+    closeDet();
+    setView(3);
+    S.cd = di;
+    if (hs == 0) { S.cs = 1; S.rz = 3; }
+    else if (hs == 1) { S.cs = 1; S.rz = 2; }
+    else if (hs == 2) S.cs = 0;
+    else { S.cs = 1; S.rz = 0; }
+}
+
+void histPress(int b) {
+    histBuild();
+    auto& L = histList();
+    int n = (int)L.size(), V = HVIS[S.hs];
+    i64 cur = n ? L[S.hi].t : -1;
+    if (b == B_B) S.hist = false;
+    else if (b == B_LEFT) histPick(S.hi - 1);
+    else if (b == B_RIGHT) histPick(S.hi + 1);
+    else if (b == B_L || b == B_R) histPick(S.hi + (b == B_R ? V : -V));
+    else if (b == B_UP && S.hs > 0) { histSelT = cur; S.hs--; }
+    else if (b == B_DOWN && S.hs < 3) { histSelT = cur; S.hs++; }
+    else if (b == B_Y) {
+        histSelT = cur;
+        S.ho = (S.ho + 1) % 3;
+        std::string s = HSORT[S.ho];
+        for (auto& c : s) c = (char)tolower(c);
+        toast("Sorted by " + s);
+    } else if (b == B_A) histToCal();
+}
+
+static int niceMax(int v) {
+    static const int steps[] = {15, 30, 60, 120, 180, 240, 360, 480, 600, 900, 1200, 1800, 2400, 3000, 6000, 12000, 24000, 60000};
+    for (int s : steps) if (s * 4 >= v) return s;
+    return (int)std::ceil(v / 4.0 / 60000) * 60000;
+}
+
+void histDraw(float dt) {
+    histA.t = S.hist && S.det ? 1.f : 0.f;
+    histA.step(dt, 11);
+    if (histA.v < .01f) return;
+    histBuild();
+    User& u = U();
+    int gi = detGame();
+    if (gi >= (int)u.games.size()) return;
+    Game& g = u.games[gi];
+    auto& L = histList();
+    int n = (int)L.size(), V = HVIS[S.hs];
+    bool live = S.hist;
+    float k = clampf(histA.v, 0, 1), sa = gAlpha;
+    gAlpha *= k;
+    backdrop();
+    if (live) addHit(0, 0, 1280, 720, [] { S.hist = false; });
+    const float W = 1060, H = 628, X = 640 - W / 2, Y = 46 + (1 - easeOut(k)) * 20;
+    shadow(X, Y, W, H, 24, 30, 12, .16f);
+    rrect(X, Y, W, H, 24, withA(WHITE, .95f));
+    rring(X, Y, W, H, 24, 2.5f, WHITE);
+    if (live) addHit(X, Y, W, H, [] {});
+    framed(g.icon, g.col, g.ini, X + 28, Y + 24, 56, 56, 10, 3);
+    text("Play history", 24, 1, X + 100, Y + 24, hexc(INK));
+    text(g.name, 14, 1, X + 100, Y + 58, hexc(MUTE), 0, 360);
+    float sw = 8;
+    for (auto s : HSCALE) sw += textW(s, 14, 1) + 30;
+    seg(X + W - 30 - sw / 2, Y + 30, {HSCALE[0], HSCALE[1], HSCALE[2], HSCALE[3]}, S.hs, [](int i) {
+        auto& L2 = histList();
+        if (!L2.empty()) histSelT = L2[S.hi].t;
+        S.hs = i;
+    });
+    btGlyph("▲▼", X + W - 30 - sw - 30, Y + 41.5f, hexc(MUTE));
+
+    // stats: one strip, split up w the same lil dividers the clock pill uses
+    int tot = 0, cnt = 0;
+    const HBucket* best = nullptr;
+    for (auto& b : histAll) if (b.mins) { tot += b.mins; cnt++; if (!best || b.mins > best->mins) best = &b; }
+    float avg = cnt ? (float)tot / cnt : 0;
+    float SY = Y + 98;
+    std::string cl[4] = {"Total", std::string("Average ") + HUNIT[S.hs], std::string("Best ") + HUNIT[S.hs], plural(cnt, HUNIT[S.hs]) + " with play"};
+    std::string cv[4] = {dur(tot), dur((int)std::lround(avg)), best ? dur(best->mins) : "–", best ? "Best: " + histLabel(*best) : "–"};
+    float SW = W - 56, cw[5] = {SW * .17f, SW * .19f, SW * .17f, SW * .27f, SW * .2f};
+    rrect(X + 28, SY, SW, 58, 14, hexc(0xf5f6fa));
+    float cx = X + 28;
+    for (int i = 0; i < 4; i++) {
+        if (i) rrect(cx, SY + 14, 2, 30, 1, hexc(0xd3d9e1));
+        text(cl[i], 12, 1, cx + 18, SY + 10, hexc(MUTE), 0, cw[i] - 30);
+        text(cv[i], i == 3 ? 14 : 18, 1, cx + 18, SY + (i == 3 ? 31 : 28), hexc(INK), 0, cw[i] - 30);
+        cx += cw[i];
+    }
+    rrect(cx, SY + 14, 2, 30, 1, hexc(0xd3d9e1));
+    btGlyph("Y", cx + 18, SY + 18.5f, hexc(INK));
+    text("Sort", 12, 1, cx + 48, SY + 10, hexc(MUTE));
+    text(HSORT[S.ho], 15, 1, cx + 48, SY + 28, hexc(S.ho ? 0x7c3aed : INK));
+    if (live) addHit(cx, SY, cw[4], 58, [] { histPress(B_Y); });
+
+    // the bar graph
+    const float GX = X + 28, GY = SY + 74, GW = W - 56, GH = 286, px0 = GX + 64, px1 = GX + GW - 20, top = GY + 46, bot = GY + GH - 54;
+    rrect(GX, GY, GW, GH, 16, hexc(0xf7f8fb));
+    if (!n) emptyBox(EMO.at("sleep"), "No sessions recorded for this game", 640, GY + GH / 2);
+    int mx = 1;
+    for (auto& b : L) mx = std::max(mx, b.mins);
+    int step = niceMax(mx);
+    float ymax = step * 4.f;
+    histGrow.t = 1;
+    histGrow.step(dt, 7);
+    float grow = easeOut(clampf(histGrow.v, 0, 1));
+    for (int i = 0; i <= 4; i++) {
+        float y = bot - (bot - top) * i / 4;
+        if (i) dashH(px0, px1, y, hexc(0xe2e6ec));
+        else rrect(px0, y - 1, px1 - px0, 2, 1, hexc(0xd5dbe3));
+        text(i ? dur(step * i) : "0", 11, 1, px0 - 12, y - lineH(11, 1) * .5f, hexc(MUTE), 2);
+    }
+    if (avg > 0 && !S.ho) {
+        float ay = bot - (bot - top) * avg / ymax * grow;
+        for (float x = px0; x < px1; x += 12) rrect(x, ay - 1, 6, 2, 1, withA(g.col, .55f));
+        text("avg", 11, 1, px1 + 4, ay - lineH(11, 1) * .5f, mixc(g.col, hexc(INK), .3f));
+    }
+    if (n) {
+        float slot = (px1 - px0) / V;
+        float st = histPan.t;
+        if (S.hi < st + 1) st = S.hi - 1.f;
+        if (S.hi > st + V - 2) st = (float)(S.hi - V + 2);
+        histPan.t = clampf(st, 0, (float)std::max(0, n - V));
+        histPan.step(dt, 12);
+        float pan = histPan.v, bw = std::min(34.f, slot * .64f);
+        int lstep = std::max(1, (int)std::ceil(46 / slot));
+        clip(px0 - 4, top - 60, px1 - px0 + 8, bot - top + 60 + 48);
+        int lastMon = -1;
+        float selX = -1, selTop = 0;
+        for (int i = std::max(0, (int)std::floor(pan) - 1); i < std::min(n, (int)std::ceil(pan + V) + 1); i++) {
+            const HBucket& b = L[i];
+            float x = px0 + (i - pan + .5f) * slot, h = (bot - top) * b.mins / ymax * grow;
+            bool on = i == S.hi;
+            if (on) rrect(x - slot / 2 + 2, top - 8, slot - 4, bot - top + 8, 8, withA(g.col, .1f));
+            if (b.mins) {
+                float hh = std::max(4.f, h), r = std::min(8.f, bw / 2);
+                Col lo = on ? g.col : mixc(g.col, WHITE, .38f);
+                if (on) shadow(x - bw / 2, bot - hh, bw, hh, r, 10, 3, .18f);
+                rgrad(x - bw / 2, bot - hh, bw, hh, r, on ? mixc(g.col, WHITE, .15f) : mixc(g.col, WHITE, .5f), lo, 0);
+                rrect(x - bw / 2, bot - std::min(hh, r), bw, std::min(hh, r), 0, lo);   // flat bottom, round top
+                if (on) { selX = x; selTop = bot - hh; }
+            } else {
+                rrect(x - std::min(5.f, bw / 2), bot - 3, std::min(10.f, bw), 3, 1.5f, hexc(on ? 0xa6aebb : 0xdde2e8));
+                if (on) { selX = x; selTop = bot - 3; }
+            }
+            if (S.ho && i < 3 && b.mins) medal("total", i + 1, x - 12, bot - h - 30, 24);
+            // x labels, spaced out so they never pile up
+            struct tm tm = tmL(b.t);
+            if (S.ho) {
+                if (i % lstep == 0 || on) text("#" + std::to_string(i + 1), 11, 1, x, bot + 8, hexc(on ? INK : MUTE), 1);
+            } else {
+                std::string lab = S.hs < 2 ? std::to_string(tm.tm_mday) : S.hs == 2 ? MON3[tm.tm_mon] : std::to_string(tm.tm_year + 1900);
+                if (i % lstep == 0 || on) text(lab, 11, 1, x, bot + 8, hexc(on ? INK : MUTE), 1);
+                int grp = S.hs < 2 ? (tm.tm_year + 1900) * 12 + tm.tm_mon : S.hs == 2 ? tm.tm_year + 1900 : -1;
+                if (grp >= 0 && grp != lastMon) {
+                    if (lastMon >= 0 || i <= pan + .5f) {
+                        std::string gl = S.hs < 2 ? std::string(MON3[tm.tm_mon]) + (tm.tm_mon == 0 || lastMon < 0 ? " " + std::to_string(tm.tm_year + 1900) : "") : std::to_string(tm.tm_year + 1900);
+                        text(gl, 11, 1, x - slot / 2 + 2, bot + 26, hexc(0x9aa2ae));
+                    }
+                    lastMon = grp;
+                }
+            }
+            if (live) addHit(x - slot / 2, top - 40, slot, bot - top + 76, [i] { if (S.hi == i) histToCal(); else histPick(i); });
+        }
+        noclip();
+        if (selX >= 0) {
+            const HBucket& b = L[S.hi];
+            std::string l1 = histLabel(b), l2 = b.mins ? dur(b.mins) : "No play";
+            float tw = std::max(textW(l1, 12, 1), textW(l2, 16, 1)) + 28;
+            float bx = clampf(selX - tw / 2, GX + 8, GX + GW - 8 - tw), by = std::max(GY + 6, selTop - 62);
+            float tipx = clampf(selX, bx + 14, bx + tw - 14);
+            shadow(bx, by, tw, 50, 12, 10, 3, .12f);
+            rrect(bx, by, tw, 50, 12, hexc(INK));
+            tri(tipx - 6, by + 50, tipx + 6, by + 50, tipx, by + 56, hexc(INK));
+            text(l1, 12, 1, bx + 14, by + 8, withA(WHITE, .7f), 0, tw - 20);
+            text(l2, 16, 1, bx + 14, by + 25, WHITE);
+        }
+        // lil scrollbar so u know where u are in the whole history
+        if (n > V) {
+            float tw2 = px1 - px0, kw = std::max(30.f, tw2 * V / n), kx = px0 + (tw2 - kw) * pan / std::max(1, n - V);
+            rrect(px0, GY + GH - 12, tw2, 4, 2, hexc(0xe6e9ee));
+            rrect(kx, GY + GH - 12, kw, 4, 2, withA(g.col, .8f));
+        }
+    }
+
+    // detail strip for the picked bar
+    float DY = GY + GH + 14, DH = Y + H - 58 - DY;
+    if (n) {
+        const HBucket& b = L[S.hi];
+        rrect(X + 28, DY, W - 56, DH, 14, hexc(0xf5f6fa));
+        text(histLabel(b), 19, 1, X + 46, DY + 14, hexc(INK), 0, 400);
+        text(histSub(b), 13, 1, X + 46, DY + 44, hexc(MUTE), 0, 400);
+        text(b.mins ? dur(b.mins) : "–", 28, 1, X + W - 46, DY + 12, hexc(INK), 2);
+        if (b.mins && avg > 0) {
+            int p = (int)std::lround((b.mins / avg - 1) * 100);
+            bool up = p >= 0;
+            std::string s = (up ? "+" : "") + std::to_string(p) + "% vs avg";
+            float w2 = textW(s, 12, 1) + 20;
+            rrect(X + W - 46 - w2, DY + 52, w2, 22, 11, hexc(up ? 0xdcfce7 : 0xfee2e2));
+            text(s, 12, 1, X + W - 46 - w2 / 2, DY + 63 - lineH(12, 1) * .5f, hexc(up ? 0x15803d : 0xb91c1c), 1);
+        }
+        // days get a mini 24h strip of the sessions, weeks get mon-sun
+        float mx0 = X + 470, mw = 330, my = DY + 26;
+        if (S.hs == 0) {
+            rrect(mx0, my, mw, 16, 8, hexc(0xe6e9ee));
+            int di = dayIndex(b.t);
+            if (di >= 0 && di < (int)u.days.size())
+                for (auto& sp : u.days[di].spans)
+                    if (sp.game == gi) rrect(mx0 + mw * sp.a / 1440, my, std::max(5.f, mw * (sp.b - sp.a) / 1440), 16, 5, g.col);
+            for (int h : {0, 6, 12, 18, 24}) {
+                char hb[4];
+                snprintf(hb, sizeof(hb), "%02d", h);
+                text(hb, 10, 1, mx0 + mw * h / 24, my + 22, hexc(MUTE), 1);
+            }
+        } else if (S.hs == 1) {
+            static const char* WK[7] = {"M", "T", "W", "T", "F", "S", "S"};
+            for (int i = 0; i < 7; i++) {
+                int di = dayIndex(b.t + (i64)i * 86400), v = 0;
+                if (di >= 0 && di < (int)u.days.size()) { auto f = u.days[di].per.find(gi); if (f != u.days[di].per.end()) v = f->second; }
+                float x = mx0 + i * (mw / 7) + mw / 14;
+                float hh = v ? 4 + 26 * std::min(1.f, v / std::max(60.f, b.mins / 2.f)) : 3;
+                rrect(x - 9, my + 28 - hh, 18, hh, 4, v ? g.col : hexc(0xdde2e8));
+                text(WK[i], 10, 1, x, my + 32, hexc(MUTE), 1);
+            }
+        } else text(std::to_string((int)std::lround(100.0 * b.mins / std::max(1, tot))) + "% of all your time in this game", 13, 1, mx0, my + 6, hexc(MUTE));
+    }
+
+    float fy = Y + H - 42;
+    text("Pick a bar, A opens it in the calendar", 13, 1, X + 30, fy - lineH(13, 1) * .5f + 10, hexc(MUTE));
+    std::vector<std::pair<std::string, std::string>> Hn = {{"◀▶", "Move"}, {"▲▼", "Range"}, {"Y", "Sort"}, {"A", "Calendar"}, {"B", "Back"}};
+    float hw = 0;
+    for (auto& h : Hn) hw += 27 + textW(h.second, 14, 1) + 22;
+    float hx = X + W - 30 - hw + 22;
+    for (auto& h : Hn) {
+        float iw = hintItem(h.first, h.second, hx, fy, hexc(INK));
+        std::string kk = h.first;
+        if (live) addHit(hx, fy - 4, iw, 30, [kk] { histPress(kk == "Y" ? B_Y : kk == "B" ? B_B : kk == "A" ? B_A : kk == "◀▶" ? B_RIGHT : B_DOWN); });
+        hx += iw + 22;
+    }
+    gAlpha = sa;
+}
+
+// =================================================================== album
+// list comes from the console's album (nand + sd), thumbs load one per frame so opening it never hitches
+struct Shots { std::vector<AlbumShot> list; std::vector<SDL_Texture*> thumb; std::vector<bool> tried; };
+static std::map<u64v, Shots> gShots;
+static SDL_Texture* gBig = nullptr;
+static int gBigI = -1;
+static u64v gBigId = 0;
+static Anim albA, albV;
+
+static Shots& shotsFor(u64v id) {
+    auto it = gShots.find(id);
+    if (it != gShots.end()) return it->second;
+    Shots& s = gShots[id];
+    s.list = platAlbumList(id);
+    s.thumb.assign(s.list.size(), nullptr);
+    s.tried.assign(s.list.size(), false);
+    return s;
+}
+int albCount(u64v id) { return (int)shotsFor(id).list.size(); }
+
+void albForget() {
+    for (auto& kv : gShots) for (SDL_Texture* t : kv.second.thumb) if (t) SDL_DestroyTexture(t);
+    gShots.clear();
+    if (gBig) SDL_DestroyTexture(gBig);
+    gBig = nullptr;
+    gBigI = -1;
+}
+
+// sdl cant clip to a rounded rect, so the corners get cut out of the pixels themselves. once per pic, who cares
+static SDL_Texture* roundedTex(SDL_Surface* s, float r) {
+    if (!s) return nullptr;
+    SDL_Surface* c = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_RGBA32, 0);
+    SDL_FreeSurface(s);
+    if (!c) return nullptr;
+    int R = (int)std::ceil(r);
+    for (int y = 0; y < c->h; y++) {
+        int dy = y < R ? R - y : y >= c->h - R ? y - (c->h - 1 - R) : 0;
+        if (!dy) continue;
+        for (int x = 0; x < c->w; x++) {
+            int dx = x < R ? R - x : x >= c->w - R ? x - (c->w - 1 - R) : 0;
+            if (!dx) continue;
+            float d = std::sqrt((dx - .5f) * (dx - .5f) + (dy - .5f) * (dy - .5f)) - r;
+            Uint8* p = (Uint8*)c->pixels + y * c->pitch + x * 4;
+            p[3] = (Uint8)(p[3] * clampf(.5f - d, 0, 1));
+        }
+    }
+    return texFromSurface(c, true);
+}
+
+void openAlb() { S.alb = true; S.ai = 0; S.av = false; requestBlur(); }
+
+void albPress(int b) {
+    int n = (int)shotsFor(U().games[detGame()].id).list.size();
+    if (b == B_B) { if (S.av) S.av = false; else S.alb = false; return; }
+    if (!n) return;
+    if (S.av) {
+        if (b == B_LEFT || b == B_L) S.ai = (S.ai + n - 1) % n;
+        else if (b == B_RIGHT || b == B_R) S.ai = (S.ai + 1) % n;
+        return;
+    }
+    if (b == B_A) S.av = true;
+    else if (b == B_LEFT && S.ai > 0) S.ai--;
+    else if (b == B_RIGHT && S.ai < n - 1) S.ai++;
+    else if (b == B_UP && S.ai >= 3) S.ai -= 3;
+    else if (b == B_DOWN && S.ai + 3 < n) S.ai += 3;
+}
+
+void photoGlyph(float x, float y, float w, float h, Col c) {
+    rring(x, y, w, h, 3, 1.6f, c);
+    tri(x + 2.5f, y + h - 2.5f, x + w * .42f, y + h * .42f, x + w * .7f, y + h - 2.5f, c);
+    circle(x + w * .72f, y + h * .32f, 1.8f, c);
+}
+
+void albDraw(float dt) {
+    albA.t = S.alb && S.det ? 1.f : 0.f;
+    albA.step(dt, 11);
+    albV.t = S.av && S.alb ? 1.f : 0.f;
+    albV.step(dt, 12);
+    if (albA.v < .01f) return;
+    User& u = U();
+    int gi = detGame();
+    if (gi >= (int)u.games.size()) return;
+    Game& g = u.games[gi];
+    Shots& sh = shotsFor(g.id);
+    int n = (int)sh.list.size();
+    bool live = S.alb && !S.av;
+    float k = clampf(albA.v, 0, 1), sa = gAlpha;
+    gAlpha *= k;
+    backdrop();
+    if (live) addHit(0, 0, 1280, 720, [] { S.alb = false; });
+    const float W = 1060, H = 628, X = 640 - W / 2, Y = 46 + (1 - easeOut(k)) * 20;
+    shadow(X, Y, W, H, 24, 30, 12, .16f);
+    rrect(X, Y, W, H, 24, withA(WHITE, .95f));
+    rring(X, Y, W, H, 24, 2.5f, WHITE);
+    if (live) addHit(X, Y, W, H, [] {});
+    framed(g.icon, g.col, g.ini, X + 28, Y + 24, 56, 56, 10, 3);
+    text("Album", 24, 1, X + 100, Y + 24, hexc(INK));
+    text(g.name, 14, 1, X + 100, Y + 58, hexc(MUTE), 0, 600);
+
+    const float GX = X + 28, GY = Y + 104, tw = (W - 56 - 40) / 3, th = tw * 9 / 16, LH = H - 104 - 70;
+    if (!n) {
+        emptyBox(EMO.at("none"), "No screenshots of this game yet", 640, Y + 300);
+        text("Press Capture while you play and they show up here", 13, 1, 640, Y + 340, hexc(MUTE), 1);
+    }
+    // more than 2 rows = scroll the grid so the pick stays on screen
+    static Anim scroll;
+    float rowH = th + 56, want = (S.ai / 3) * rowH - (LH - rowH) / 2;
+    int rows = (n + 2) / 3;
+    scroll.t = clampf(want, 0, std::max(0.f, rows * rowH - 16 - LH));
+    scroll.step(dt, 12);
+    bool loaded = false;
+    clip(X + 10, GY - 8, W - 20, LH + 8);
+    for (int i = 0; i < n; i++) {
+        float x = GX + (i % 3) * (tw + 20), y = GY + (i / 3) * rowH - scroll.v;
+        if (y > GY + LH || y + rowH < GY - 8) continue;
+        bool on = i == S.ai;
+        // one thumb per frame, whatever's visible first
+        if (!sh.tried[i] && !loaded) { sh.tried[i] = true; loaded = true; sh.thumb[i] = roundedTex(platAlbumThumb(sh.list[i]), 12 * 320 / tw); }
+        shadow(x, y, tw, th, 12, 12, 4, on ? .18f : .08f);
+        if (sh.thumb[i]) img(sh.thumb[i], x, y, tw, th);
+        else rrect(x, y, tw, th, 12, hexc(0xeef1f5, (Uint8)(sh.tried[i] ? 255 : 120 + 80 * std::sin(gT * 4 + i))));
+        rring(x, y, tw, th, 12, 2, withA(WHITE, .8f));
+        if (on) focusRing(x, y, tw, th, 12, 5);
+        i64 t = sh.list[i].t;
+        struct tm tm = tmL(t);
+        text(std::string(WD3[tm.tm_wday]) + " " + dShort(t), 14, 1, x + 4, y + th + 12, hexc(on ? INK : MUTE));
+        text(hm(tm.tm_hour * 60 + tm.tm_min), 13, 1, x + tw - 4, y + th + 12, hexc(MUTE), 2);
+        if (live) addHit(x, y, tw, th + 40, [i] { if (S.ai == i) S.av = true; else S.ai = i; });
+    }
+    noclip();
+
+    float fy = Y + H - 42;
+    text("From your Album, sorted newest first", 13, 1, X + 30, fy - lineH(13, 1) * .5f + 10, hexc(MUTE));
+    std::vector<std::pair<std::string, std::string>> Hn = {{"A", "View"}, {"✥", "Move"}, {"B", "Back"}};
+    float hw = 0;
+    for (auto& h : Hn) hw += 27 + textW(h.second, 14, 1) + 22;
+    float hx = X + W - 30 - hw + 22;
+    for (auto& h : Hn) {
+        float iw = hintItem(h.first, h.second, hx, fy, hexc(INK));
+        std::string kk = h.first;
+        if (live) addHit(hx, fy - 4, iw, 30, [kk] { albPress(kk == "A" ? B_A : kk == "B" ? B_B : B_RIGHT); });
+        hx += iw + 22;
+    }
+
+    // full screen viewer. the big jpeg only decodes when u actually open it
+    if (albV.v > .01f && n) {
+        int ai = std::min(S.ai, n - 1);
+        if (gBigI != ai || gBigId != g.id) {
+            if (gBig) SDL_DestroyTexture(gBig);
+            gBig = roundedTex(platAlbumImage(sh.list[ai]), 14 * 1280 / 1120.f);
+            gBigI = ai;
+            gBigId = g.id;
+        }
+        float v = clampf(albV.v, 0, 1), s2 = gAlpha;
+        gAlpha = s2 * v;
+        rrect(0, 0, 1280, 720, 0, hexc(0x0d0f14, 235));
+        if (S.av) addHit(0, 0, 1280, 720, [] { S.av = false; });
+        float iw = 1120 * (.94f + .06f * easeOut(v)), ih = iw * 9 / 16, ix = 640 - iw / 2, iy = 330 - ih / 2;
+        if (gBig) img(gBig, ix, iy, iw, ih);
+        else if (sh.thumb[ai]) img(sh.thumb[ai], ix, iy, iw, ih);
+        text(std::to_string(ai + 1) + " / " + std::to_string(n), 15, 1, 640, 676, withA(WHITE, .8f), 1);
+        std::vector<std::pair<std::string, std::string>> H2 = {{"◀▶", "Browse"}, {"B", "Back"}};
+        float hx2 = 1200;
+        for (int j = (int)H2.size() - 1; j >= 0; j--) hx2 -= 27 + textW(H2[j].second, 14, 1) + (j ? 22 : 0);
+        for (auto& h : H2) hx2 += hintItem(h.first, h.second, hx2, 668, withA(WHITE, .9f)) + 22;
+        for (int side : {-1, 1}) {
+            float ax = side < 0 ? 36 : 1244, ay = 330;
+            circle(ax, ay, 22, withA(WHITE, .14f));
+            if (side < 0) tri(ax - 6, ay, ax + 4, ay - 8, ax + 4, ay + 8, WHITE);
+            else tri(ax + 6, ay, ax - 4, ay - 8, ax - 4, ay + 8, WHITE);
+            if (S.av) addHit(ax - 26, ay - 26, 52, 52, [side] { albPress(side < 0 ? B_LEFT : B_RIGHT); });
+        }
+        gAlpha = s2;
+    }
+    gAlpha = sa;
+}

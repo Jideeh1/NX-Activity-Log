@@ -15,7 +15,9 @@ static struct {
     int vol = 70;           // %
     int loop = 0;           // 0 all, 1 one, 2 off
     int last = -1;
+    bool shuffle = false;
 } P;
+static std::vector<int> gHist;     // where shuffle came from, so prev still goes back
 
 static bool gWant = false;        // user wants it playing (play/pause button)
 static bool gStarted = false;     // mixer has the current song going (maybe paused)
@@ -28,13 +30,13 @@ static bool gBar = false, gList = false;
 static int gF = 1, gSel = 0;
 static float gVolPop = -1;        // >0 = volume bubble showing (counts down)
 
-enum { F_PREV, F_PLAY, F_NEXT, F_LOOP, F_VOL, F_LIST, F_MUS, F_SFX, F_N };
+enum { F_PREV, F_PLAY, F_NEXT, F_SHUF, F_LOOP, F_VOL, F_LIST, F_MUS, F_SFX, F_N };
 
 // ------------------------------------------------------------------ prefs
 void savePrefs() {
     std::ostringstream o;
     o << "music_muted=" << P.musicMuted << "\nsfx_muted=" << P.sfxMuted << "\nvolume=" << P.vol << "\nloop="
-      << (P.loop == 1 ? "one" : P.loop == 2 ? "off" : "all") << "\nlast=" << P.last << "\nlaunched=" << P.launched << "\ngrid=" << S.grid << "\n";
+      << (P.loop == 1 ? "one" : P.loop == 2 ? "off" : "all") << "\nlast=" << P.last << "\nlaunched=" << P.launched << "\ngrid=" << S.grid << "\nshuffle=" << P.shuffle << "\n";
     platWriteText("settings.txt", o.str());
 }
 static void loadPrefs() {
@@ -52,6 +54,7 @@ static void loadPrefs() {
         else if (k == "last") P.last = n;
         else if (k == "launched") P.launched = n;
         else if (k == "grid") S.grid = n;   // list or grid sticks between launches
+        else if (k == "shuffle") P.shuffle = n;
     }
 }
 
@@ -116,11 +119,26 @@ static void togglePlay() {
     else fadeTo(0, .35f);
 }
 
+// shuffle picks any song but the one playing
+static int nextIndex() {
+    if (!P.shuffle || gTr.size() < 2) return gCur + 1;
+    int i;
+    do i = rand() % (int)gTr.size(); while (i == gCur);
+    return i;
+}
+static void goNext(float fade) {
+    gHist.push_back(gCur);
+    if (gHist.size() > 50) gHist.erase(gHist.begin());
+    playTrack(nextIndex(), fade);
+}
+
 static void step(int d) {
     // prev a few secs in = back to the start of this one, like every player ever
     if (d < 0 && gPos > 3) { playTrack(gCur, .4f); return; }
     gWant = gWant || !P.musicMuted;
-    playTrack(gCur + d, .6f);
+    if (d > 0) goNext(.6f);
+    else if (P.shuffle && !gHist.empty()) { int i = gHist.back(); gHist.pop_back(); playTrack(i, .6f); }
+    else playTrack(gCur - 1, .6f);
 }
 
 static void setMusicMuted(bool m) {
@@ -168,14 +186,14 @@ void musicTick(float dt) {
     if (platMusicEnded()) {
         gStarted = false;
         if (P.loop == 1) playTrack(gCur, .3f);
-        else if (P.loop == 0) playTrack(gCur + 1, .6f);
+        else if (P.loop == 0) goNext(.6f);
         else { gWant = false; gPos = 0; gLevel = gLevelT = 0; }
     }
 }
 
 bool musicBarOpen() { return gBar || gBarA.v > .02f; }
 bool musicListOpen() { return gList || gListA.v > .02f; }
-std::vector<long> musicSig() { return {gBar, gList, gF, gSel, gCur, gWant, P.loop, P.vol, P.musicMuted, P.sfxMuted, gVolPop > 0}; }
+std::vector<long> musicSig() { return {gBar, gList, gF, gSel, gCur, gWant, P.shuffle, P.loop, P.vol, P.musicMuted, P.sfxMuted, gVolPop > 0}; }
 
 static void openList() { gList = true; gSel = std::max(0, gCur); requestBlur(); }
 static void closeBar() { gBar = false; gVolPop = -1; }
@@ -186,6 +204,7 @@ static void activate(int f) {
         case F_PREV: step(-1); break;
         case F_PLAY: togglePlay(); break;
         case F_NEXT: step(1); break;
+        case F_SHUF: P.shuffle = !P.shuffle; savePrefs(); toast(P.shuffle ? "Shuffle on" : "Shuffle off"); break;
         case F_LOOP: P.loop = (P.loop + 1) % 3; savePrefs(); toast(P.loop == 0 ? "Loop: all songs" : P.loop == 1 ? "Loop: this song" : "Loop: off"); break;
         case F_VOL: gVolPop = gVolPop > 0 ? -1 : 2.5f; break;
         case F_LIST: openList(); break;
@@ -276,6 +295,12 @@ static void glyph(int f, float cx, float cy, Col c) {
             rrect(cx + 4.5f, cy - 6, 2.5f, 12, 1, c);
             tri(cx + 4, cy, cx - 6, cy - 6, cx - 6, cy + 6, c);
             break;
+        case F_SHUF:
+            line(cx - 8, cy - 5, cx - 4, cy - 5, 2, c); line(cx - 4, cy - 5, cx + 2, cy + 5, 2, c); line(cx + 2, cy + 5, cx + 4, cy + 5, 2, c);
+            line(cx - 8, cy + 5, cx - 4, cy + 5, 2, c); line(cx - 4, cy + 5, cx + 2, cy - 5, 2, c); line(cx + 2, cy - 5, cx + 4, cy - 5, 2, c);
+            tri(cx + 8.5f, cy - 5, cx + 4, cy - 8.5f, cx + 4, cy - 1.5f, c);
+            tri(cx + 8.5f, cy + 5, cx + 4, cy + 1.5f, cx + 4, cy + 8.5f, c);
+            break;
         case F_LOOP: {
             rring(cx - 8, cy - 6, 16, 12, 5, 2.2f, c);
             rrect(cx + 1, cy - 8, 5, 5, 0, WHITE);   // cut a gap for the arrow head
@@ -343,7 +368,7 @@ void musicBarDraw(float dt) {
     gAlpha *= k;
     if (gBar) addHit(0, 0, 1280, 720, [] { closeBar(); });   // tap anywhere else = close it
 
-    const float BW[F_N] = {38, 46, 38, 38, 38, 38, togW("Music"), togW("SFX")};
+    const float BW[F_N] = {38, 46, 38, 38, 38, 38, 38, togW("Music"), togW("SFX")};
     float bw = 0;
     for (float b : BW) bw += b + 6;
     float W = 10 + 48 + 14 + 220 + 14 + bw + 2 * (2 + 12) + 6, H = 68;
@@ -368,7 +393,7 @@ void musicBarDraw(float dt) {
 
     float x = mx + mw + 14, cy = Y + H / 2;
     for (int f = 0; f < F_N; f++) {
-        if (f == F_LOOP || f == F_MUS) { rrect(x + 4, cy - 15, 2, 30, 1, hexc(0xd3d9e1)); x += 14; }
+        if (f == F_SHUF || f == F_MUS) { rrect(x + 4, cy - 15, 2, 30, 1, hexc(0xd3d9e1)); x += 14; }
         float w = BW[f], h = f == F_PLAY ? 46 : 38, by = cy - h / 2;
         bool foc = gBar && gF == f;
         if (f == F_PLAY) {
@@ -379,8 +404,9 @@ void musicBarDraw(float dt) {
         } else if (f == F_MUS || f == F_SFX) {
             toggleBtn(x, by, h, f == F_MUS ? "Music" : "SFX", f == F_MUS ? !P.musicMuted : !P.sfxMuted, f == F_SFX);
         } else {
-            Col c = hexc(f == F_LOOP && P.loop == 2 ? 0xb6bcc6 : INK);
+            Col c = hexc((f == F_LOOP && P.loop == 2) || (f == F_SHUF && !P.shuffle) ? 0xb6bcc6 : INK);
             glyph(f, x + w / 2, cy, c);
+            if (f == F_SHUF && P.shuffle) circle(x + w / 2, by + h - 4, 2, hexc(0x8b5cf6));
             if (f == F_LOOP && P.loop == 1) text("1", 9, 1, x + w - 6, by + 3, hexc(0x8b5cf6), 1);
         }
         if (foc) focusRing(x, by, w, h, f == F_PLAY ? h / 2 : 12, 4);

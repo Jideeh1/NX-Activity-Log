@@ -239,6 +239,40 @@ void line(float x1, float y1, float x2, float y2, float thick, Col c) {
     quad(x1 + nx, y1 + ny, x2 + nx, y2 + ny, x2 - nx, y2 - ny, x1 - nx, y1 - ny, c);
 }
 
+void sector(float cx, float cy, float r0, float r1, float a0, float a1, Col c) {
+    if (r1 - r0 < .3f || a1 <= a0 || c.a == 0) return;
+    int n = std::max(1, (int)std::ceil((a1 - a0) * r1 / 6.f));
+    std::vector<SDL_Vertex> v;
+    std::vector<int> idx;
+    SDL_Color col = sc(c);
+    for (int i = 0; i <= n; i++) {
+        float a = a0 + (a1 - a0) * i / n, ca = std::cos(a), sa = std::sin(a);
+        v.push_back(SDL_Vertex{SDL_FPoint{cx + ca * r1, cy + sa * r1}, col, SDL_FPoint{0, 0}});
+        v.push_back(SDL_Vertex{SDL_FPoint{cx + ca * r0, cy + sa * r0}, col, SDL_FPoint{0, 0}});
+        if (i) { int k = i * 2; idx.insert(idx.end(), {k - 2, k - 1, k, k - 1, k + 1, k}); }
+    }
+    SDL_RenderGeometry(gR, nullptr, v.data(), (int)v.size(), idx.data(), (int)idx.size());
+}
+void arcStroke(float cx, float cy, float r, float a0, float a1, float thick, Col c, bool round) {
+    sector(cx, cy, r - thick / 2, r + thick / 2, a0, a1, c);
+    if (round) {
+        circle(cx + std::cos(a0) * r, cy + std::sin(a0) * r, thick / 2, c);
+        circle(cx + std::cos(a1) * r, cy + std::sin(a1) * r, thick / 2, c);
+    }
+}
+void strip(const float* xs, const float* top, const float* bot, int n, Col c) {
+    if (n < 2) return;
+    std::vector<SDL_Vertex> v;
+    std::vector<int> idx;
+    SDL_Color col = sc(c);
+    for (int i = 0; i < n; i++) {
+        v.push_back(SDL_Vertex{SDL_FPoint{xs[i], top[i]}, col, SDL_FPoint{0, 0}});
+        v.push_back(SDL_Vertex{SDL_FPoint{xs[i], std::max(top[i], bot[i])}, col, SDL_FPoint{0, 0}});
+        if (i) { int k = i * 2; idx.insert(idx.end(), {k - 2, k - 1, k, k - 1, k + 1, k}); }
+    }
+    SDL_RenderGeometry(gR, nullptr, v.data(), (int)v.size(), idx.data(), (int)idx.size());
+}
+
 void glow(float cx, float cy, float rad, Col c) {
     SDL_Texture* t = bake("glow", 128, 128, [](int px, int py) {
         float dx = (px + .5f - 64) / 64.f, dy = (py + .5f - 64) / 64.f, d = std::sqrt(dx * dx + dy * dy);

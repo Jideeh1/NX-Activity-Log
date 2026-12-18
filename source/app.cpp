@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <set>
 #include <thread>
 
 std::vector<User> gUsers;
@@ -67,15 +68,16 @@ float clampf(float v, float a, float b) { return v < a ? a : v > b ? b : v; }
 
 i64 perStart(int p) {
     struct tm t = tmL(gToday);
-    if (p == 0) return gToday - (i64)((t.tm_wday + 6) % 7) * 86400;   // weeks start monday, sorry americans
-    if (p == 1) return gToday - (i64)(t.tm_mday - 1) * 86400;
-    if (p == 2) return gToday - (i64)t.tm_yday * 86400;
+    if (p == 0) return gToday;
+    if (p == 1) return gToday - (i64)((t.tm_wday + 6) % 7) * 86400;   // weeks start monday, sorry americans
+    if (p == 2) return gToday - (i64)(t.tm_mday - 1) * 86400;
+    if (p == 3) return gToday - (i64)t.tm_yday * 86400;
     return 0;
 }
 std::vector<PerStat> perStats(int p) {
     std::vector<PerStat> out;
     User& u = U();
-    if (p == 3) {
+    if (p == 4) {
         for (int i = 0; i < (int)u.games.size(); i++)
             out.push_back(PerStat{i, u.games[i].mins, (int)u.games[i].launches, u.games[i].last, u.games[i].first});
         return out;
@@ -84,9 +86,12 @@ std::vector<PerStat> perStats(int p) {
     int s = std::max(0, dayIndex(perStart(p)));
     for (int i = s; i < (int)u.days.size(); i++)
         for (auto& kv : u.days[i].per) {
+            // today counts sessions instead of days, "1 day played" today is kinda useless lol
+            int n = 1;
+            if (p == 0) { n = 0; for (auto& sp : u.days[i].spans) if (sp.game == kv.first) n++; }
             auto it = m.find(kv.first);
-            if (it == m.end()) m[kv.first] = PerStat{kv.first, kv.second, 1, u.days[i].t, u.days[i].t};
-            else { it->second.mins += kv.second; it->second.cnt++; it->second.last = u.days[i].t; }
+            if (it == m.end()) m[kv.first] = PerStat{kv.first, kv.second, n, u.days[i].t, u.days[i].t};
+            else { it->second.mins += kv.second; it->second.cnt += n; it->second.last = u.days[i].t; }
         }
     for (auto& kv : m) out.push_back(kv.second);
     return out;
@@ -97,7 +102,7 @@ int weekRankOf(int gi) {
     static std::vector<int> rank;
     if (cacheGen != gDataGen || cacheUser != gUi) {
         cacheGen = gDataGen; cacheUser = gUi;
-        auto w = perStats(0);
+        auto w = perStats(1);
         std::sort(w.begin(), w.end(), [](const PerStat& a, const PerStat& b) { return a.mins > b.mins; });
         rank.assign(U().games.size(), 0);
         for (size_t i = 0; i < w.size(); i++) rank[w[i].g] = (int)i + 1;
@@ -294,8 +299,8 @@ void sfxOnce(int which) { platSfx(which); gSfxDone = true; }
 // instead of sprinkling sound calls in every view we just diff the ui state before/after a press.
 // something moved = hover, something happened = select. lazy? yes. works? also yes
 static std::vector<long> uiSig() {
-    std::vector<long> v = {S.view, S.grid, S.of, S.per, S.sort, S.rk, S.rs, S.rb, S.cs, S.cd, S.ab, S.det, S.di, S.pick, S.pickSel, S.bye,
-            S.launching, gUi, (long)(gToastT * 1000)};
+    std::vector<long> v = {S.view, S.grid, S.of, S.per, S.sort, S.rk, S.rs, S.rb, S.cs, S.cd, S.ab, S.det, S.di, S.hist, S.hs, S.ho, S.hi,
+            S.df, S.alb, S.ai, S.av, S.rz, S.pick, S.pickSel, S.bye, S.launching, gUi, (long)(gToastT * 1000)};
     auto m = musicSig();
     auto up = updSig();
     m.insert(m.end(), up.begin(), up.end());
@@ -355,6 +360,14 @@ static void avatarAt(User& u, float x, float y, float s) {
     rring(x, y, s, s, s / 2, std::max(2.f, s * .07f), WHITE);
 }
 
+// the refresh arrow. arc + a lil arrowhead at the end, spins while the reload runs
+static void refreshIcon(float cx, float cy, float r, float ang, Col c) {
+    float a0 = ang + .6f, a1 = ang + 5.3f;
+    arcStroke(cx, cy, r, a0, a1, 2.4f, c, true);
+    float ex = cx + std::cos(a1) * r, ey = cy + std::sin(a1) * r, tx = -std::sin(a1), ty = std::cos(a1), nx = std::cos(a1), ny = std::sin(a1);
+    tri(ex + tx * 5, ey + ty * 5, ex - nx * 4.2f - tx * 1.5f, ey - ny * 4.2f - ty * 1.5f, ex + nx * 4.2f - tx * 1.5f, ey + ny * 4.2f - ty * 1.5f, c);
+}
+
 static Anim gTitleW;
 static void drawTop() {
     User& u = U();
@@ -382,9 +395,16 @@ static void drawTop() {
     int bat = platBattery(&ch);
     std::string pct = std::to_string(std::max(0, bat)) + "%";
     float cw = textW(clk, 15, 1), dw = textW(dt, 15, 1), pw = textW(pct, 15, 1);
-    float sw = 18 + cw + 22 + dw + (bat >= 0 ? 22 + pw + 7 + 26 : 0) + 18, sx2 = 1256 - sw;
+    float sw = 14 + 22 + 12 + 2 + 12 + cw + 22 + dw + (bat >= 0 ? 22 + pw + 7 + 26 : 0) + 18, sx2 = 1256 - sw;
+    bool spin = gRefreshT >= 0;
     pill(sx2, 16, sw, 46);
-    float x = sx2 + 18;
+    // refresh lives in the status pill, w its ZL chip sitting on the edge like the dock's L/R
+    if (spin) rrect(sx2 + 6, 22, 38, 34, 15, hexc(0xf3f0ff));
+    refreshIcon(sx2 + 25, 39, 7.5f, spin ? (gT - gRefreshT) * 9 : 0, hexc(spin ? 0x7c3aed : INK));
+    keyChip("ZL", sx2 + 14, 10);
+    addHit(sx2, 10, 50, 52, [] { appPress(B_ZL); });
+    float x = sx2 + 14 + 22 + 12;
+    rrect(x, 30, 2, 18, 1, hexc(0xd3d9e1)); x += 14;
     text(clk, 15, 1, x, 39 - lineH(15, 1) * .5f, hexc(INK)); x += cw + 10;
     rrect(x, 30, 2, 18, 1, hexc(0xd3d9e1)); x += 12;
     text(dt, 15, 1, x, 39 - lineH(15, 1) * .5f, hexc(INK)); x += dw + 10;
@@ -611,7 +631,11 @@ std::vector<std::pair<std::string, std::string>> viewHints(bool right) {
     if (S.view == 0) return right ? decltype(viewHints(true)){{"A", "Open"}, {"+", "Exit"}} : decltype(viewHints(true)){{"Y", S.grid ? "List view" : "Grid view"}, {"−", "Switch user"}};
     if (S.view == 1) return right ? decltype(viewHints(true)){{"A", "Open"}, {"X", "Export"}} : decltype(viewHints(true)){{"◀▶", "Period"}, {"Y", "Sort"}};
     if (S.view == 2) return right ? decltype(viewHints(true)){{"X", "Export"}, {"+", "Exit"}} : decltype(viewHints(true)){{"◀▶", "Move"}, {"Y", "Days, months, years"}};
-    if (S.view == 3) return right ? decltype(viewHints(true)){{"X", "Export"}, {"+", "Exit"}} : decltype(viewHints(true)){{"✥", "Move"}, {"Y", "Change view"}};
+    if (S.view == 3) {
+        if (right) return {{"X", "Export"}, {"+", "Exit"}};
+        if (S.cs == 1) return {{"◀▶", S.rz == 0 ? "Month" : "Day"}, {"▲▼", "Zoom"}};
+        return {{"✥", "Move"}, {"Y", "Change view"}};
+    }
     return right ? decltype(viewHints(true)){{"A", "Show QR"}, {"+", "Exit"}} : decltype(viewHints(true)){{"✥", "Choose link"}, {"−", "Switch user"}};
 }
 
@@ -622,7 +646,8 @@ static void pressInner(int b) {
     if (musicPress(b)) return;
     if (S.pick) return pickPress(b);
     if (S.det) return detPress(b);
-    if (b == B_L || b == B_ZL) return setView(S.view - 1);
+    if (b == B_ZL) return refreshData();
+    if (b == B_L) return setView(S.view - 1);
     if (b == B_R) return setView(S.view + 1);
     if (b == B_MINUS) return openPick();
     if (b == B_PLUS) { S.bye = true; return; }
@@ -645,6 +670,105 @@ void appPress(int b) {
     if (gSfxDone || uiSig() == before) return;
     bool move = (b >= B_LEFT && b <= B_DOWN) || b == B_L || b == B_R || b == B_ZL;
     platSfx(move ? SFX_HOVER : SFX_SELECT);
+}
+
+// ================================================================== refresh
+// ZL = reread every game's play time. the pdm read is slow-ish so it runs on a thread, the spin is so u know it heard u
+float gRefreshT = -1;
+static std::thread gRefreshTh;
+static std::atomic<bool> gRefreshDone(false);
+static std::vector<RawUser> gRefreshRaw;
+
+void refreshData() {
+    if (gRefreshT >= 0 || S.boot) return;
+    gRefreshT = gT;
+    gRefreshDone = false;
+    gRefreshTh = std::thread([] {
+        gRefreshRaw = platLoadUsers([](float) {});
+        gRefreshDone = true;
+    });
+}
+
+static void refreshTick() {
+    if (gRefreshT < 0 || !gRefreshDone || gT - gRefreshT < .8f) return;
+    if (gRefreshTh.joinable()) gRefreshTh.join();
+    gRefreshT = -1;
+    if (gRefreshRaw.empty()) { toast("Couldn't read play times " + EMO.at("none")); return; }
+    u64v keepId = S.det ? U().games[detGame()].id : 0;
+    int keepUi = gUi, keepOf = S.of;
+    // old textures out first. icons r shared between users so collect them once, no double free pls
+    std::set<SDL_Texture*> dead;
+    for (auto& u : gUsers) {
+        if (u.avatar) dead.insert(u.avatar);
+        for (auto& g : u.games) if (g.icon) dead.insert(g.icon);
+    }
+    albForget();
+    gUsers.clear();
+    buildUsers(gRefreshRaw);
+    gRefreshRaw.clear();
+    for (SDL_Texture* t : dead) SDL_DestroyTexture(t);
+    gUi = std::min(keepUi, (int)gUsers.size() - 1);
+    gDataGen++;
+    ovReset();
+    S.of = keepOf;
+    if (S.det && keepId) {
+        int gi = -1;
+        for (int i = 0; i < (int)U().games.size(); i++) if (U().games[i].id == keepId) gi = i;
+        if (gi >= 0) detRebind(gi); else closeDet();
+    }
+    toast("Play times refreshed " + EMO.at("yay"));
+}
+
+// ================================================================== right stick
+// calendar: month view flips months, year ring flips years, time of day goes week by week. hold it n it keeps going.
+// top games + the grid scroll smooth, list overview flips pages, everywhere else it's just a held d-pad
+static float gRsX = 0, gRsY = 0, gRsHold = 0;
+static int gRsDir = 0, gRsFlip = 0;
+
+static bool overlayUp() { return S.boot || S.det || S.pick || musicBarOpen() || musicListOpen() || updOpen() || S.bye || S.launching; }
+static float deadz(float v) { return std::fabs(v) < .25f ? 0 : (v - (v > 0 ? .25f : -.25f)) / .75f; }
+
+static void calStick(float dt) {
+    float v = std::fabs(gRsX) >= std::fabs(gRsY) ? gRsX : -gRsY;
+    int d = std::fabs(v) > .5f ? (v > 0 ? 1 : -1) : 0;
+    if (!d) { gRsDir = 0; return; }
+    if (d != gRsDir) { gRsDir = d; gRsHold = .45f; }
+    else { gRsHold -= dt; if (gRsHold > 0) return; gRsHold = .22f; }
+    auto before = uiSig();
+    if (S.cs == 2) S.cd = std::max(0, std::min(S.cd + 7 * d, (int)U().days.size() - 1));
+    else calShiftMonth(S.cs == 1 && S.rz == 0 ? 12 * d : d);
+    if (uiSig() != before) platSfx(SFX_SELECT);
+}
+
+static void anyStick(float dt) {
+    if (S.boot || S.bye || S.launching) { gRsDir = 0; return; }
+    bool h = std::fabs(gRsX) >= std::fabs(gRsY);
+    float v = h ? gRsX : gRsY;
+    int d = std::fabs(v) > .5f ? (v > 0 ? 1 : -1) : 0;
+    int key = !d ? 0 : h ? (d > 0 ? B_RIGHT : B_LEFT) : (d > 0 ? B_DOWN : B_UP);
+    if (!key) { gRsDir = 0; return; }
+    if (key != gRsDir) { gRsDir = key; gRsHold = .32f; }
+    else { gRsHold -= dt; if (gRsHold > 0) return; gRsHold = .11f; }
+    appPress(key);
+}
+
+static void stickTick(float dt) {
+    bool free = !overlayUp() && gPrevView < 0;
+    if (free && S.view == 3) { calStick(dt); gRsFlip = 0; return; }
+    if (free && S.view == 1) {
+        // top games: stick scrolls the list, doesnt touch the pick
+        gRsDir = 0;
+        float y = deadz(gRsY);
+        if (y) rkScrollBy(-y * 900 * dt);
+        return;
+    }
+    if (!free || S.view != 0 || !ovHasItems()) { gRsFlip = 0; anyStick(dt); return; }
+    gRsDir = 0;
+    if (S.grid) { float y = deadz(gRsY); if (y) ovScrollBy(-y * 900 * dt); gRsFlip = 0; return; }
+    float x = std::fabs(gRsX) >= std::fabs(gRsY) ? gRsX : gRsY;
+    int d = std::fabs(x) > .5f ? (x > 0 ? 1 : -1) : 0;
+    if (d && d != gRsFlip) ovPage(d);
+    gRsFlip = d;
 }
 
 void appTap(float x, float y) {
@@ -683,6 +807,7 @@ static void drawFrame(float dt) {
     gHitFloor = 0;
     gTitleW.step(dt, 14);
     musicTick(dt);
+    refreshTick();
     if (S.boot && gBootOut < 0) { drawBg(dt); drawBoot(dt); return; }
     if (gUsers.empty()) { drawBg(dt); drawBoot(dt); return; }
 
@@ -699,6 +824,10 @@ static void drawFrame(float dt) {
     musicBarDraw(dt);
     if (musicListOpen()) gHitFloor = gHits.size();
     musicListDraw(dt);
+    if (S.hist) gHitFloor = gHits.size();
+    histDraw(dt);
+    if (S.alb) gHitFloor = gHits.size();
+    albDraw(dt);
     if (S.pick) gHitFloor = gHits.size();
     pickDraw(dt);
     if (updOpen()) gHitFloor = gHits.size();
@@ -753,6 +882,9 @@ int main(int argc, char** argv) {
                 if (b >= B_LEFT && b <= B_DOWN) { held = b; heldT = 0; rep = 0; }
             } else if (e.type == SDL_JOYBUTTONUP) {
                 if (e.jbutton.button == held) held = -1;
+            } else if (e.type == SDL_JOYAXISMOTION && (e.jaxis.axis == 2 || e.jaxis.axis == 3)) {
+                float v = e.jaxis.value / 32767.f;
+                if (e.jaxis.axis == 2) gRsX = v; else gRsY = v;
             } else if (e.type == SDL_JOYAXISMOTION && e.jaxis.axis < 2) {
                 int v = e.jaxis.value, d = -1;
                 if (e.jaxis.axis == 0) d = v < -16000 ? B_LEFT : v > 16000 ? B_RIGHT : -1;
@@ -771,7 +903,7 @@ int main(int argc, char** argv) {
                 if (k == SDLK_LEFT) b = B_LEFT; else if (k == SDLK_RIGHT) b = B_RIGHT; else if (k == SDLK_UP) b = B_UP; else if (k == SDLK_DOWN) b = B_DOWN;
                 else if (k == SDLK_RETURN || k == 'a') b = B_A; else if (k == SDLK_ESCAPE || k == 'b') b = B_B;
                 else if (k == 'x') b = B_X; else if (k == 'y') b = B_Y; else if (k == 'q') b = B_L; else if (k == 'e') b = B_R;
-                else if (k == '-') b = B_MINUS; else if (k == '=') b = B_PLUS;
+                else if (k == '-') b = B_MINUS; else if (k == '=') b = B_PLUS; else if (k == 'r') b = B_ZL; else if (k == 'z') b = B_ZR;
                 if (b >= 0) appPress(b);
             }
         }
@@ -786,6 +918,7 @@ int main(int argc, char** argv) {
             heldT += dt;
             if (heldT > .38f) { rep += dt; while (rep > .09f) { rep -= .09f; appPress(held); } }
         }
+        if (!S.boot) stickTick(dt);
         drawFrame(dt);
         gfxFrameEnd();
 #ifndef __SWITCH__
@@ -794,6 +927,7 @@ int main(int argc, char** argv) {
         SDL_RenderPresent(ren);
     }
     loader.join();
+    if (gRefreshTh.joinable()) gRefreshTh.join();
     platSfxExit();
     SDL_DestroyRenderer(ren);
 #ifdef __SWITCH__

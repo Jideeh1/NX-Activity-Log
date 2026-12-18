@@ -25,6 +25,11 @@ void tri(float x1, float y1, float x2, float y2, float x3, float y3, Col c);
 void quad(float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4, Col c);
 void line(float x1, float y1, float x2, float y2, float thick, Col c);
 void glow(float cx, float cy, float rad, Col c);
+// slice of a donut between two radii, angles in radians (0 = right, clockwise). the ring bars use it so they hug the middle
+void sector(float cx, float cy, float r0, float r1, float a0, float a1, Col c);
+void arcStroke(float cx, float cy, float r, float a0, float a1, float thick, Col c, bool round = false);
+// vertical strip: column i spans xs[i] from top[i] down to bot[i]. the calendar water uses it so the wave + fill r one shape
+void strip(const float* xs, const float* top, const float* bot, int n, Col c);
 
 SDL_Texture* texFromSurface(SDL_Surface* s, bool freeSurface);
 SDL_Texture* asset(const char* name);

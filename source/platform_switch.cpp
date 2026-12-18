@@ -16,13 +16,14 @@
 #include <strings.h>
 #include <vector>
 
-static bool g_pl = false, g_romfs = false, g_psm = false;
+static bool g_pl = false, g_romfs = false, g_psm = false, g_caps = false;
 static int  g_utcOffset = 0;
 
 bool platInit() {
     g_romfs = R_SUCCEEDED(romfsInit());
     g_pl = R_SUCCEEDED(plInitialize(PlServiceType_User));
     g_psm = R_SUCCEEDED(psmInitialize());
+    g_caps = R_SUCCEEDED(capsaInitialize());
 
     Result rc = accountInitialize(AccountServiceType_Application);
     if (R_FAILED(rc)) rc = accountInitialize(AccountServiceType_System);
@@ -45,6 +46,7 @@ void platExit() {
     nsExit();
     accountExit();
     if (g_psm) psmExit();
+    if (g_caps) capsaExit();
     if (g_pl) plExit();
     if (g_romfs) romfsExit();
     platUpdateFinish();
@@ -563,6 +565,76 @@ static std::vector<std::pair<AccountUid, Session>> loadSessions(const std::funct
     free(ev);
     return out;
 }
+
+// ------------------------------------------------------------------ album
+
+// the whole album gets listed once (nand + sd) n then filtered per game. listing is one ipc call per storage, ez
+static std::vector<CapsAlbumEntry> g_album;
+static bool g_albumRead = false;
+
+static i64 civilDays(int y, int m, int d) {
+    y -= m <= 2;
+    i64 era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400), doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (i64)doe - 719468;
+}
+
+std::vector<AlbumShot> platAlbumList(u64v appId) {
+    std::vector<AlbumShot> out;
+    if (!g_caps) return out;
+    if (!g_albumRead) {
+        g_albumRead = true;
+        for (CapsAlbumStorage st : {CapsAlbumStorage_Nand, CapsAlbumStorage_Sd}) {
+            bool mounted = false;
+            if (R_FAILED(capsaIsAlbumMounted(st, &mounted)) || !mounted) continue;
+            u64 n = 0;
+            if (R_FAILED(capsaGetAlbumFileCount(st, &n)) || !n) continue;
+            std::vector<CapsAlbumEntry> buf(n);
+            u64 got = 0;
+            if (R_SUCCEEDED(capsaGetAlbumFileList(st, &got, buf.data(), n))) g_album.insert(g_album.end(), buf.begin(), buf.begin() + std::min(got, n));
+        }
+    }
+    for (auto& e : g_album) {
+        const CapsAlbumFileId& f = e.file_id;
+        if (f.application_id != appId) continue;
+        if (f.content != CapsAlbumFileContents_ScreenShot && f.content != CapsAlbumFileContents_ExtraScreenShot) continue;
+        AlbumShot s;
+        // album stamps r already console local time, so this is our "local seconds" straight up
+        const CapsAlbumFileDateTime& d = f.datetime;
+        s.t = civilDays(d.year, d.month, d.day) * 86400 + d.hour * 3600 + d.minute * 60 + d.second;
+        memcpy(s.id, &f, std::min(sizeof(s.id), sizeof(f)));
+        out.push_back(s);
+    }
+    std::stable_sort(out.begin(), out.end(), [](const AlbumShot& a, const AlbumShot& b) { return a.t > b.t; });
+    return out;
+}
+
+static SDL_Surface* albumLoad(const AlbumShot& s, bool thumb) {
+    if (!g_caps) return nullptr;
+    CapsAlbumFileId f;
+    memcpy(&f, s.id, sizeof(f));
+    u64 fsz = 0;
+    if (R_FAILED(capsaGetAlbumFileSize(&f, &fsz)) || !fsz) fsz = 0x80000;
+    int W = thumb ? 320 : 1280, H = thumb ? 180 : 720;
+    size_t isz = (size_t)W * H * 4;
+    void* pix = malloc(isz);
+    void* work = malloc(fsz);
+    SDL_Surface* out = nullptr;
+    u64 w = 0, h = 0;
+    Result rc = pix && work ? (thumb ? capsaLoadAlbumScreenShotThumbnailImage(&w, &h, &f, pix, isz, work, fsz)
+                                     : capsaLoadAlbumScreenShotImage(&w, &h, &f, pix, isz, work, fsz))
+                            : MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    if (R_SUCCEEDED(rc) && w && h && w * h * 4 <= isz) {
+        out = SDL_CreateRGBSurfaceWithFormat(0, (int)w, (int)h, 32, SDL_PIXELFORMAT_RGBA32);
+        if (out)
+            for (u64 y = 0; y < h; y++) memcpy((Uint8*)out->pixels + y * out->pitch, (Uint8*)pix + y * w * 4, w * 4);
+    }
+    free(work);
+    free(pix);
+    return out;
+}
+SDL_Surface* platAlbumThumb(const AlbumShot& s) { return albumLoad(s, true); }
+SDL_Surface* platAlbumImage(const AlbumShot& s) { return albumLoad(s, false); }
 
 std::vector<RawUser> platLoadUsers(const std::function<void(float)>& progress) {
     std::vector<RawUser> users;

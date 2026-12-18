@@ -30,6 +30,9 @@ void platUpdateCheck(const std::string&, const std::string&) {}
 UpdateInfo platUpdateInfo() { UpdateInfo i; i.state = UPD_NONE; return i; }
 void platUpdateDownload() {}
 void platUpdateFinish() {}
+std::vector<AlbumShot> platAlbumList(u64v) { return {}; }
+SDL_Surface* platAlbumThumb(const AlbumShot&) { return nullptr; }
+SDL_Surface* platAlbumImage(const AlbumShot&) { return nullptr; }
 void platSfxInit() {}
 void platSfx(int) {}
 void platSfxExit() {}

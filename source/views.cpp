@@ -24,7 +24,7 @@ std::vector<std::string> wrapText(const std::string& s, int pt, int kind, float 
 
 static float midY(float y, float h, int pt, int kind = 1) { return y + h / 2 - lineH(pt, kind) * .5f; }
 
-static void seg(float cx, float y, const std::vector<std::string>& items, int sel, bool arrows, std::function<void(int)> on) {
+static void segArrows(float cx, float y, const std::vector<std::string>& items, int sel, bool arrows, std::function<void(int)> on) {
     float pad = 15, w = 8;
     std::vector<float> ws;
     for (auto& s : items) { ws.push_back(textW(s, 14, 1) + pad * 2); w += ws.back(); }
@@ -190,8 +190,38 @@ static void ovAct() {
         std::vector<int> all;
         for (int i = 0; i < (int)U().games.size(); i++) all.push_back(i);
         openDet(it.gi, all);
-    } else if (it.type == 3) { S.per = 0; S.rk = 0; setView(1); }
+    } else if (it.type == 3) { S.per = 1; S.rk = 0; setView(1); }
     else setView(1);
+}
+
+// right stick (or the touch drag later maybe) scrolls the overview. grid glides, list flips pages
+bool ovHasItems() { return !ovItems.empty(); }
+void ovScrollBy(float dy) {
+    if (ovItems.empty()) return;
+    float bot = 0;
+    for (auto& it : ovItems) bot = std::max(bot, it.y + it.h);
+    float lo = std::min(0.f, VY + VH - 8 - bot);
+    ovPanY.t = clampf(ovPanY.t + dy, lo, 0);
+    OvItem& a = ovItems[S.of];
+    float top = VY + 8, btm = VY + VH - 8;
+    if (a.y + ovPanY.t >= top - 1 && a.y + a.h + ovPanY.t <= btm + 1) return;
+    // the pick scrolled off screen, so grab whatever tile is closest that's still showing
+    float ax = a.x + a.w / 2, ay = a.y + a.h / 2 + (dy < 0 ? 1e4f : -1e4f), bs = 1e12f;
+    int best = -1;
+    for (int i = 0; i < (int)ovItems.size(); i++) {
+        OvItem& e = ovItems[i];
+        if (e.y + ovPanY.t < top - 1 || e.y + e.h + ovPanY.t > btm + 1) continue;
+        float d = std::fabs(e.x + e.w / 2 - ax) * 3 + std::fabs(e.y + e.h / 2 - ay);
+        if (d < bs) { bs = d; best = i; }
+    }
+    if (best >= 0 && best != S.of) { S.of = best; platSfx(SFX_HOVER); }
+}
+void ovPage(int d) {
+    if (ovItems.empty()) return;
+    int p = ovItems[S.of].page, np = std::max(0, std::min(p + d, ovPages - 1));
+    if (np == p) return;
+    for (int i = 0; i < (int)ovItems.size(); i++) if (ovItems[i].page == np) { S.of = i; break; }
+    platSfx(SFX_HOVER);
 }
 
 void ovPress(int b) {
@@ -247,7 +277,7 @@ static void tileStat(const OvItem& it, bool sel) {
         text(std::to_string(u.games.size()) + " games · " + num(u.launches) + " launches", 13, 1, px, cy + 66, hexc(MUTE));
         if (u.totMins >= 6000) text(EMO.at("proud"), 15, 1, x + w - 18, cy + 66, hexc(MUTE), 2);
     } else {
-        auto wk = perStats(0);
+        auto wk = perStats(1);
         std::sort(wk.begin(), wk.end(), [](const PerStat& a, const PerStat& b) { return a.mins > b.mins; });
         float cy = y + 22;
         icon("week", px, cy + 1, 18);
@@ -328,18 +358,21 @@ void ovDraw(float dt) {
 // =================================================================== ranking
 static std::vector<PerStat> ranked;
 static Anim rkY;
-static const char* PERN[4] = {"This week", "This month", "This year", "All time"};
+static std::string rkFollow;
+void rkScrollBy(float dy) { rkY.t += dy; }
+static const char* PERN[5] = {"Today", "This week", "This month", "This year", "All time"};
 static std::string sortName(int i) {
     static const char* a[4] = {"Play time", "Launches", "Last played", "First played"};
-    if (i == 1 && S.per != 3) return "Days played";
+    if (i == 1 && S.per == 0) return "Sessions";
+    if (i == 1 && S.per != 4) return "Days played";
     return a[i];
 }
 static void rkBuild() {
-    static int kU = -1, kP = -1, kS = -1;
-    if (kU == gUi && kP == S.per && kS == S.sort) return;
-    kU = gUi; kP = S.per; kS = S.sort;
+    static int kU = -1, kP = -1, kS = -1, kG = -1;
+    if (kU == gUi && kP == S.per && kS == S.sort && kG == gDataGen) return;
+    kU = gUi; kP = S.per; kS = S.sort; kG = gDataGen;
     ranked = perStats(S.per);
-    ranked.erase(std::remove_if(ranked.begin(), ranked.end(), [](const PerStat& p) { return p.mins <= 0 && S.per != 3; }), ranked.end());
+    ranked.erase(std::remove_if(ranked.begin(), ranked.end(), [](const PerStat& p) { return p.mins <= 0 && S.per != 4; }), ranked.end());
     std::stable_sort(ranked.begin(), ranked.end(), [](const PerStat& a, const PerStat& b) {
         if (S.sort == 1) return a.cnt > b.cnt;
         if (S.sort == 2) return a.last > b.last;
@@ -347,7 +380,7 @@ static void rkBuild() {
         return a.mins > b.mins;
     });
 }
-static void setPer(int p) { S.per = (p + 4) % 4; S.rk = 0; rkY.set(0); }
+static void setPer(int p) { S.per = (p + 5) % 5; S.rk = 0; rkY.set(0); }
 
 void rkPress(int b) {
     rkBuild();
@@ -373,11 +406,12 @@ void rkDraw(float dt) {
     rkBuild();
     User& u = U();
     S.rk = std::max(0, std::min(S.rk, (int)ranked.size() - 1));
-    std::string rng = S.per == 3 ? "" : dShort(perStart(S.per)) + " to today";
-    setTitle(S.per == 3 ? "Top games of all time" : std::string("Top games ") + (S.per == 0 ? "this week" : S.per == 1 ? "this month" : "this year"), rng);
+    static const char* PW[4] = {"today", "this week", "this month", "this year"};
+    std::string rng = S.per == 4 ? "" : S.per == 0 ? dShort(gToday) : dShort(perStart(S.per)) + " to today";
+    setTitle(S.per == 4 ? "Top games of all time" : std::string("Top games ") + PW[S.per], rng);
     setAcc(ranked.empty() ? u.col : u.games[ranked[S.rk].g].col);
-    header(S.per == 0 ? "week" : "rank", "Top games");
-    seg(660, VY + 6, {PERN[0], PERN[1], PERN[2], PERN[3]}, S.per, true, [](int i) { setPer(i); });
+    header(S.per <= 1 ? "week" : "rank", "Top games");
+    segArrows(650, VY + 6, {PERN[0], PERN[1], PERN[2], PERN[3], PERN[4]}, S.per, true, [](int i) { setPer(i); });
     rightHint("Y", "Sorted by", sortName(S.sort));
 
     const float cR = VX + 16, cC = VX + 88, cT = VX + 152, cB = VX + 556, cBW = 228, cP = VX + 886, cN = VX + 1016, cL = VX + VW - 18;
@@ -386,14 +420,20 @@ void rkDraw(float dt) {
     text("Title", 12, 1, cT, hy, hexc(MUTE));
     text("Share of play", 12, 1, cB, hy, hexc(MUTE));
     text("Play time", 12, 1, cP, hy, hexc(MUTE), 1);
-    text(S.per == 3 ? "Launches" : "Days played", 12, 1, cN, hy, hexc(MUTE), 1);
+    text(S.per == 4 ? "Launches" : S.per == 0 ? "Sessions" : "Days played", 12, 1, cN, hy, hexc(MUTE), 1);
     text(S.sort == 3 ? "First played" : "Last played", 12, 1, cL, hy, hexc(MUTE), 2);
-    if (ranked.empty()) { emptyBox(EMO.at("sleep"), S.per == 0 ? "Nothing played this week" : "Nothing played yet", 640, 380); return; }
+    if (ranked.empty()) { emptyBox(EMO.at("sleep"), S.per == 0 ? "Nothing played today" : S.per == 1 ? "Nothing played this week" : "Nothing played yet", 640, 380); return; }
 
     const float top = VY + 92, rowH = 62, gap = 8, viewH = VY + VH - 4 - top;
     float selTop = S.rk * (rowH + gap);
-    if (selTop + rkY.t < 0) rkY.t = -selTop;
-    if (selTop + rowH + rkY.t > viewH) rkY.t = viewH - selTop - rowH;
+    // only chase the pick when the pick actually changes, otherwise the right stick can scroll wherever it wants
+    std::string fk = std::to_string(S.rk) + "|" + std::to_string(S.per) + "|" + std::to_string(S.sort);
+    if (rkFollow != fk) {
+        rkFollow = fk;
+        if (selTop + rkY.t < 0) rkY.t = -selTop;
+        if (selTop + rowH + rkY.t > viewH) rkY.t = viewH - selTop - rowH;
+    }
+    rkY.t = clampf(rkY.t, std::min(0.f, viewH - ranked.size() * (rowH + gap) + gap), 0);
     rkY.step(dt, 14);
     int mx = 1;
     for (auto& r : ranked) mx = std::max(mx, r.mins);
@@ -407,7 +447,7 @@ void rkDraw(float dt) {
         rrect(x, y, w, rowH, 10, withA(WHITE, sel ? 1 : .72f));
         if (sel) { shadow(x, y, w, rowH, 10, 10, 3, .06f); focusRing(x + 3, y + 3, w - 6, rowH - 6, 8, 3); }
         int rank = i + 1;
-        if (S.sort == 0 && rank <= 3) medal(S.per == 0 ? "week" : "total", rank, cR + 14, y + 13, 34, sel ? std::sin(gT * 3.2f) * 5 : 0);
+        if (S.sort == 0 && rank <= 3) medal(S.per <= 1 ? "week" : "total", rank, cR + 14, y + 13, 34, sel ? std::sin(gT * 3.2f) * 5 : 0);
         else text(std::to_string(rank), 17, 1, cR + 32, midY(y, rowH, 17), hexc(MUTE), 1);
         framed(g.icon, g.col, g.ini, cC, y + 9, 44, 44, 6, 3);
         text(g.name, 16, 1, cT, midY(y, rowH, 16), hexc(INK), 0, cB - cT - 30);

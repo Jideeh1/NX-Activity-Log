@@ -19,6 +19,7 @@ static std::thread g_th;
 static std::atomic<bool> g_stop(false);
 static std::string g_self = "sdmc:/switch/activity-log.nro", g_url;
 static bool g_net = false;
+static bool g_fake = false;   // debug_update file = pretend theres a new version, nothing real gets touched
 
 static const char* DIR_ = "sdmc:/switch/activity-log";
 static std::string tmpPath() { return std::string(DIR_) + "/update.nro"; }
@@ -100,8 +101,35 @@ static bool newer(const std::string& a, const std::string& b) {
     return false;
 }
 
+// drop a file called debug_update in sdmc:/switch/activity-log/ to see the popup w/o a real release.
+// first line = the tag (v1.3.0 if empty), the rest = the notes. delete the file to turn it off
+static bool fakeCheck(const std::string& current) {
+    FILE* f = fopen((std::string(DIR_) + "/debug_update").c_str(), "rb");
+    if (!f) return false;
+    std::string body;
+    char buf[512];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) body.append(buf, n);
+    fclose(f);
+    size_t nl = body.find('\n');
+    std::string tag = body.substr(0, nl);
+    while (!tag.empty() && (tag.back() == '\r' || tag.back() == ' ')) tag.pop_back();
+    std::string notes = nl == std::string::npos ? "" : body.substr(nl + 1);
+    if (tag.empty()) tag = "v1.3.0";
+    if (notes.empty()) notes = "- Play history as a bar graph\n- Album page for every game\n- Year ring zoom and colours\n- Right stick scrolling";
+    std::lock_guard<std::mutex> l(g_mx);
+    g_info = UpdateInfo();
+    g_info.current = current;
+    g_info.tag = tag;
+    g_info.notes = notes;
+    g_info.state = UPD_AVAILABLE;
+    g_fake = true;
+    return true;
+}
+
 void platUpdateCheck(const std::string& repo, const std::string& current) {
     remove((tmpPath() + ".part").c_str());
+    if (fakeCheck(current)) return;
     {
         std::lock_guard<std::mutex> l(g_mx);
         g_info = UpdateInfo();
@@ -142,6 +170,18 @@ void platUpdateDownload() {
     if (platUpdateInfo().state != UPD_AVAILABLE) return;
     if (g_th.joinable()) g_th.join();
     setState(UPD_DOWNLOADING);
+    if (g_fake) {
+        // fake download: just walk the bar to 100 so the whole flow can be checked
+        g_th = std::thread([] {
+            for (int i = 1; i <= 40 && !g_stop; i++) {
+                svcSleepThread(60000000ULL);
+                std::lock_guard<std::mutex> l(g_mx);
+                g_info.progress = i / 40.f;
+            }
+            setState(UPD_READY);
+        });
+        return;
+    }
     g_th = std::thread([] {
         mkdir("sdmc:/switch", 0777);
         mkdir(DIR_, 0777);
@@ -183,7 +223,7 @@ void platUpdateFinish() {
     g_stop = true;
     if (g_th.joinable()) g_th.join();
     if (g_net) { curl_global_cleanup(); socketExit(); g_net = false; }
-    if (platUpdateInfo().state != UPD_READY) return;
+    if (platUpdateInfo().state != UPD_READY || g_fake) return;
     std::string old = g_self + ".old";
     remove(old.c_str());
     if (rename(g_self.c_str(), old.c_str()) != 0) remove(g_self.c_str());

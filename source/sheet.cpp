@@ -15,11 +15,20 @@ void openDet(int gi, const std::vector<int>& list) {
     S.di = 0;
     for (int i = 0; i < (int)list.size(); i++) if (list[i] == gi) S.di = i;
     S.det = true;
+    S.df = 0;
     detGi = gi;
     detIn.t = 1;
     detStep.set(0);
 }
-static void closeDet() { S.det = false; detIn.t = 0; }
+void closeDet() { S.det = false; S.hist = false; S.alb = false; S.av = false; detIn.t = 0; }
+int detGame() { return detGi; }
+// refresh rebuilt the game list, so point the sheet at wherever this game landed now
+void detRebind(int gi) {
+    S.dl.clear();
+    for (int i = 0; i < (int)U().games.size(); i++) S.dl.push_back(i);
+    S.di = gi;
+    detGi = gi;
+}
 static void stepDet(int d) {
     int n = (int)S.dl.size();
     if (n < 2) return;
@@ -29,11 +38,23 @@ static void stepDet(int d) {
     detStep.t = 0;
 }
 
+// sheet focus: 0 play, 1 album, 2 the 14 day card (opens history)
+static void detAct() {
+    if (S.df == 0) launchGame(detGi);
+    else if (S.df == 1) openAlb();
+    else openHist(0);
+}
+
 void detPress(int b) {
-    if (b == B_B) closeDet();
+    if (S.hist) return histPress(b);
+    if (S.alb) return albPress(b);
+    if (b == B_Y) return openHist(-1);
+    if (b == B_LEFT) S.df = (S.df + 2) % 3;
+    else if (b == B_RIGHT) S.df = (S.df + 1) % 3;
+    else if (b == B_B) closeDet();
     else if (b == B_UP) stepDet(-1);
     else if (b == B_DOWN) stepDet(1);
-    else if (b == B_A) launchGame(detGi);
+    else if (b == B_A) detAct();
     else if (b == B_X) exportCsv();
     else if (b == B_PLUS) { closeDet(); S.bye = true; }
     else if (b == B_L || b == B_R) { closeDet(); setView(S.view + (b == B_R ? 1 : -1)); }
@@ -94,7 +115,22 @@ void detDraw(float dt) {
     tri(bx + 18, bmid - 7, bx + 18, bmid + 7, bx + 31, bmid, WHITE);
     text("Play", 17, 1, bx + 40, midY(py, bh, 17), WHITE);
     btGlyph("A", bx + bw - 30, bmid - 10.5f, withA(WHITE, .9f));
-    addHit(bx, py, bw, bh, [] { launchGame(detGi); });
+    addHit(bx, py, bw, bh, [] { S.df = 0; launchGame(detGi); });
+    if (S.df == 0) focusRing(bx, py, bw, bh, 19, 5);
+    // album pill right of play, w a lil count badge
+    int nShots = albCount(g.id);
+    std::string cnt = nShots < 0 ? "…" : std::to_string(nShots);
+    float alw = textW("Album", 16, 1), cnw = textW(cnt, 12, 1) + 14;
+    float ax = bx + bw + 14, aw = 16 + 18 + 9 + alw + 10 + cnw + 8;
+    shadow(ax, py, aw, bh, 19, 10, 4, .08f);
+    rrect(ax, py, aw, bh, 19, WHITE);
+    rring(ax, py, aw, bh, 19, 2, hexc(0xe3e7ec));
+    photoGlyph(ax + 16, bmid - 7.5f, 18, 15, hexc(INK));
+    text("Album", 16, 1, ax + 43, midY(py, bh, 16), hexc(INK));
+    rrect(ax + aw - 8 - cnw, py + 9, cnw, 20, 10, hexc(0xf3f0ff));
+    text(cnt, 12, 1, ax + aw - 8 - cnw / 2, midY(py + 9, 20, 12), hexc(0x7c3aed), 1);
+    addHit(ax, py, aw, bh, [] { S.df = 1; openAlb(); });
+    if (S.df == 1) focusRing(ax, py, aw, bh, 19, 5);
 
     float cy = 232 + oy, cwid = 164;
     std::string L1[3] = {"Launches", "Average session", "Share of all play"};
@@ -130,6 +166,15 @@ void detDraw(float dt) {
         mx = std::max(mx, m14[i]);
     }
     text("Last 14 days · " + std::to_string(days) + (days == 1 ? " day, " : " days, ") + dur(tot) + (days ? "" : "  " + EMO.at("sleep")), 12, 1, cx + 20, ly + 18, hexc(MUTE));
+    // the whole card is a button into the full history now
+    {
+        float hlw = textW("Full history", 12, 1);
+        Col hc = hexc(S.df == 2 ? 0x7c3aed : MUTE);
+        text("Full history", 12, 1, cx + lwid - 20 - 10, ly + 18, hc, 2);
+        tri(cx + lwid - 24, ly + 20, cx + lwid - 24, ly + 30, cx + lwid - 18, ly + 25, hc);
+        if (S.df == 2) { btGlyph("A", cx + lwid - 30 - hlw - 30, ly + 14, hexc(0x7c3aed)); focusRing(cx, ly, lwid, lh, 14, 5); }
+        addHit(cx, ly, lwid, lh, [] { S.df = 2; openHist(0); });
+    }
     static const char* WL[7] = {"S", "M", "T", "W", "T", "F", "S"};
     for (int i = 0; i < 14; i++) {
         float x = cx + 34 + i * 34.5f, base = ly + lh - 40;
@@ -197,7 +242,8 @@ void detDraw(float dt) {
         text(F[i], 14, 1, x, my + 226, hexc(INK), 0, 100);
     }
 
-    std::vector<std::pair<std::string, std::string>> H = {{"A", "Play"}, {"B", "Back"}, {"▲▼", "Games"}, {"X", "Export"}, {"+", "Exit"}};
+    static const char* AL[3] = {"Play", "Album", "History"};
+    std::vector<std::pair<std::string, std::string>> H = {{"A", AL[S.df]}, {"B", "Back"}, {"◀▶", "Select"}, {"▲▼", "Games"}, {"Y", "History"}, {"X", "Export"}};
     float hw = 32;
     for (auto& h : H) hw += 27 + textW(h.second, 14, 1) + 18;
     float hx = 1252 - hw + 18, hy = 658;
@@ -207,7 +253,7 @@ void detDraw(float dt) {
     for (auto& h : H) {
         float iw = hintItem(h.first, h.second, hx, hy + 11.5f, hexc(INK));
         std::string kk = h.first;
-        addHit(hx, hy, iw, 44, [kk] { detPress(kk == "A" ? B_A : kk == "B" ? B_B : kk == "X" ? B_X : kk == "+" ? B_PLUS : B_DOWN); });
+        addHit(hx, hy, iw, 44, [kk] { detPress(kk == "A" ? B_A : kk == "B" ? B_B : kk == "X" ? B_X : kk == "Y" ? B_Y : kk == "◀▶" ? B_RIGHT : B_DOWN); });
         hx += iw + 18;
     }
     gAlpha = sa;

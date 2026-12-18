@@ -83,18 +83,24 @@ extern float gT;
 int rankOf(int gi);
 int weekRankOf(int gi);
 struct PerStat { int g; int mins; int cnt; i64 last; i64 first; };
-std::vector<PerStat> perStats(int p);  // p: 0 week, 1 month, 2 year, 3 all time
+std::vector<PerStat> perStats(int p);  // p: 0 today, 1 week, 2 month, 3 year, 4 all time
 i64 perStart(int p);
 
 struct UiState {
     int view = 0;                 // 0 overview 1 ranking 2 records 3 calendar 4 about
     bool grid = false;
     int of = -1;
-    int per = 0, sort = 0, rk = 0;
+    int per = 1, sort = 0, rk = 0;
     int rs = 0, rb = -1;
     int cs = 0, cd = -1;
     int ab = 0;
     bool det = false;
+    bool hist = false;            // play history overlay on the game sheet
+    int hs = 0, ho = 0, hi = 0;   // history scale (days/weeks/months/years), sort, picked bar
+    int df = 0;                   // sheet focus: 0 play, 1 album, 2 the 14 day card
+    bool alb = false, av = false; // album overlay + its full screen viewer
+    int ai = 0;
+    int rz = 0;                   // year ring zoom: 0 year 1 month 2 week 3 day
     std::vector<int> dl;
     int di = 0;
     bool pick = false;
@@ -114,6 +120,22 @@ void recDraw(float dt);  void recPress(int b);
 void calDraw(float dt);  void calPress(int b);
 void abDraw(float dt);   void abPress(int b);
 void detDraw(float dt);  void detPress(int b);  void openDet(int gi, const std::vector<int>& list);
+void closeDet();
+int detGame();
+void detRebind(int gi);
+void histDraw(float dt); void histPress(int b); void openHist(int scale);
+void albDraw(float dt);  void albPress(int b);  void openAlb();
+void albForget();
+int albCount(u64v id);
+void photoGlyph(float x, float y, float w, float h, Col c);
+void calShiftMonth(int dm);
+void ovScrollBy(float dy);
+void ovPage(int d);
+bool ovHasItems();
+void rkScrollBy(float dy);
+void refreshData();
+extern float gRefreshT;
+std::string plural(int n, const std::string& w);
 void pickDraw(float dt); void pickPress(int b); void openPick();
 void launchDraw(float dt); void launchGame(int gi);
 void setView(int v);
