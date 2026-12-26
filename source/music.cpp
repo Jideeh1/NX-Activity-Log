@@ -1,5 +1,3 @@
-// bg music: the lil now-playing pill by the dock, the full bar that pops up over it (ZR), and the song list.
-// the mixer only gets told open / play / pause / volume, every fade is done here by hand each frame
 #include "app.h"
 
 #include <algorithm>
@@ -12,28 +10,35 @@ static int gCur = -1;
 
 static struct {
     bool musicMuted = false, sfxMuted = false, launched = false;
-    int vol = 70;           // %
-    int loop = 0;           // 0 all, 1 one, 2 off
+    int vol = 70;
+    int loop = 0;
     int last = -1;
     bool shuffle = false;
 } P;
-static std::vector<int> gHist;     // where shuffle came from, so prev still goes back
+static std::vector<int> gHist, gFwd;
 
-static bool gWant = false;        // user wants it playing (play/pause button)
-static bool gStarted = false;     // mixer has the current song going (maybe paused)
+// gWant = what the user wants. the mixer only really pauses (gHwPaused) once the fade is done, all fades r by hand in musicTick
+static bool gWant = false;
+static bool gOpen = false;
+static bool gStarted = false;
 static bool gHwPaused = false;
-static float gLevel = 0, gLevelT = 0, gRate = 1;   // fade multiplier on top of the volume
+static bool gHush = false;
+static float gLevel = 0, gLevelT = 0, gRate = 1;
 static float gPos = 0;
 
 static Anim gBarA, gListA, gScroll;
 static bool gBar = false, gList = false;
-static int gF = 1, gSel = 0;
-static float gVolPop = -1;        // >0 = volume bubble showing (counts down)
+static int gF = 1, gSel = 0, gSeen = -1;
+static float gVolPop = -1;
 
 enum { F_PREV, F_PLAY, F_NEXT, F_SHUF, F_LOOP, F_VOL, F_LIST, F_MUS, F_SFX, F_N };
 
-// ------------------------------------------------------------------ prefs
-void savePrefs() {
+static bool gDirty = false;
+static float gSaveT = 0;
+void savePrefs() { gDirty = true; gSaveT = 1; }   // the real save waits a sec. holding volume kept hammering the sd card, kawawa naman
+void prefsFlush() {
+    if (!gDirty) return;
+    gDirty = false;
     std::ostringstream o;
     o << "music_muted=" << P.musicMuted << "\nsfx_muted=" << P.sfxMuted << "\nvolume=" << P.vol << "\nloop="
       << (P.loop == 1 ? "one" : P.loop == 2 ? "off" : "all") << "\nlast=" << P.last << "\nlaunched=" << P.launched << "\ngrid=" << S.grid << "\nshuffle=" << P.shuffle << "\n";
@@ -53,12 +58,12 @@ static void loadPrefs() {
         else if (k == "loop") P.loop = v == "one" ? 1 : v == "off" ? 2 : 0;
         else if (k == "last") P.last = n;
         else if (k == "launched") P.launched = n;
-        else if (k == "grid") S.grid = n;   // list or grid sticks between launches
+        else if (k == "grid") S.grid = n;
         else if (k == "shuffle") P.shuffle = n;
     }
 }
 
-// "Mii Maker - Main Theme" -> Main Theme / Mii Maker, "Title (Wii Play)" -> Title / Wii Play
+// song info is literally just the file name: "game - song" or "song (game)". anything else n the whole thing is the title
 static Track parseTrack(const std::string& f) {
     Track t;
     t.title = f;
@@ -77,7 +82,6 @@ static Track parseTrack(const std::string& f) {
     return t;
 }
 
-// ------------------------------------------------------------------ playback
 static float vol01() { return P.vol / 100.f; }
 
 static void fadeTo(float t, float secs) {
@@ -85,31 +89,53 @@ static void fadeTo(float t, float secs) {
     gRate = std::fabs(t - gLevel) / std::max(.05f, secs);
 }
 
-static void playTrack(int i, float fadeSecs) {
-    if (gTr.empty()) return;
-    i = (i + (int)gTr.size()) % (int)gTr.size();
+static bool playTrack(int i, float fadeSecs) {
+    gStarted = gHwPaused = false;
+    gLevel = gLevelT = 0;
+    platMusicVolume(0);
+    // load first, THEN start at zero volume n fade up. nobody asked for a half loaded song at full blast in their ears
+    gOpen = platMusicOpen(i);
+    if (!gOpen) return false;
     gCur = i;
     gPos = 0;
-    gStarted = false;
-    gHwPaused = false;
-    gLevel = 0;
-    platMusicVolume(0);
     P.last = i;
     savePrefs();
-    // load first, THEN start at zero volume and fade up. no blasting a half loaded song in ur ears
-    if (!platMusicOpen(i)) return;
-    if (gWant && !P.musicMuted) {
+    if (gWant && !P.musicMuted && !gHush) {
         platMusicStart();
         gStarted = true;
         fadeTo(1, fadeSecs);
     }
+    return true;
+}
+
+// song wont open = try the next one over (d = which way), the one we came from goes last. all of em dead = no music, bahala na
+static void go(int i, int d, float fade, std::vector<int>& pile) {
+    int n = (int)gTr.size(), was = gCur;
+    bool ok = false;
+    for (int k = 0; k < n && !ok; k++) {
+        int j = ((i + d * k) % n + n) % n;
+        if (j != was || !k) ok = playTrack(j, fade);
+    }
+    if (!ok && was >= 0) ok = playTrack(was, fade);
+    if (!ok) { gWant = false; gPos = 0; return; }
+    if (was < 0 || was == gCur) return;
+    pile.push_back(was);
+    if (pile.size() > 50) pile.erase(pile.begin());
 }
 
 static void resume(float secs) {
-    if (gCur < 0) return;
+    if (!gOpen) return go(std::max(0, gCur), 1, secs, gHist);
     if (!gStarted) { platMusicStart(); gStarted = true; gPos = 0; gLevel = 0; }
     if (gHwPaused) { platMusicPause(false); gHwPaused = false; }
     fadeTo(1, secs);
+}
+
+// for clips: the song fades out n picks up right where it was after. gWant stays as is kasi its not the user who paused it
+void musicHush(bool on) {
+    if (gHush == on) return;
+    gHush = on;
+    if (on) fadeTo(0, .25f);
+    else if (gWant && !P.musicMuted) resume(.9f);
 }
 
 static void togglePlay() {
@@ -119,26 +145,26 @@ static void togglePlay() {
     else fadeTo(0, .35f);
 }
 
-// shuffle picks any song but the one playing
 static int nextIndex() {
     if (!P.shuffle || gTr.size() < 2) return gCur + 1;
     int i;
     do i = rand() % (int)gTr.size(); while (i == gCur);
     return i;
 }
-static void goNext(float fade) {
-    gHist.push_back(gCur);
-    if (gHist.size() > 50) gHist.erase(gHist.begin());
-    playTrack(nextIndex(), fade);
+// shuffle: prev walks back thru what u really heard, next walks it forward again. no shuffle = plain list order
+static void hop(int d, float fade) {
+    std::vector<int>& from = d > 0 ? gFwd : gHist;
+    int n = (int)gTr.size(), i = ((d > 0 ? nextIndex() : gCur - 1) + n) % n;
+    while (!from.empty() && from.back() == gCur) from.pop_back();
+    if (!from.empty() && (P.shuffle || from.back() == i)) { i = from.back(); from.pop_back(); }
+    else if (d > 0) gFwd.clear();
+    go(i, d, fade, d > 0 ? gHist : gFwd);
 }
 
 static void step(int d) {
-    // prev a few secs in = back to the start of this one, like every player ever
-    if (d < 0 && gPos > 3) { playTrack(gCur, .4f); return; }
+    if (d < 0 && gPos > 3) return go(gCur, 1, .4f, gHist);
     gWant = gWant || !P.musicMuted;
-    if (d > 0) goNext(.6f);
-    else if (P.shuffle && !gHist.empty()) { int i = gHist.back(); gHist.pop_back(); playTrack(i, .6f); }
-    else playTrack(gCur - 1, .6f);
+    hop(d, .6f);
 }
 
 static void setMusicMuted(bool m) {
@@ -158,44 +184,46 @@ void musicInit() {
         gTr.back().secs = platMusicSeconds((int)i);
     }
     if (gTr.empty()) return;
+    srand((unsigned)platNow());
     int pick = 0;
     if (!P.launched) {
-        // very first open = the activity log theme. its literally the namesake, it has to be first
         for (size_t i = 0; i < names.size(); i++)
             if (names[i] == "Activity Log - Software Library") pick = (int)i;
         P.launched = true;
     } else if (gTr.size() > 1) {
-        srand((unsigned)platNow());
         do pick = rand() % (int)gTr.size(); while (pick == P.last);
     }
     gWant = !P.musicMuted;
-    playTrack(pick, 1.8f);
+    go(pick, 1, 1.8f, gHist);
 }
 
 void musicTick(float dt) {
+    if (gDirty && (gSaveT -= dt) <= 0) prefsFlush();
+    if (gVolPop > 0) gVolPop -= dt;
     if (gCur < 0) return;
     if (gLevel != gLevelT) {
         float d = gRate * dt;
         gLevel = gLevel < gLevelT ? std::min(gLevelT, gLevel + d) : std::max(gLevelT, gLevel - d);
-        if (gLevel <= 0 && gLevelT <= 0 && gStarted && !gHwPaused) { platMusicPause(true); gHwPaused = true; }
     }
-    // ease-in curve on the fade, linear volume ramps sound way too sudden at the bottom end
+    if (gLevel <= 0 && gLevelT <= 0 && gStarted && !gHwPaused) { platMusicPause(true); gHwPaused = true; }
+    // squared cuz a straight line fade sounds way too sudden down at the quiet end
     platMusicVolume(vol01() * gLevel * gLevel);
     if (gStarted && !gHwPaused) gPos += dt;
-    if (gVolPop > 0) gVolPop -= dt;
-    if (platMusicEnded()) {
-        gStarted = false;
-        if (P.loop == 1) playTrack(gCur, .3f);
-        else if (P.loop == 0) goNext(.6f);
+    if (gStarted && platMusicEnded()) {
+        gStarted = false;   // mixer says "ended" every frame till the next start. we heard u the first time
+        if (P.loop == 1) go(gCur, 1, .3f, gHist);
+        else if (P.loop == 0) hop(1, .6f);
         else { gWant = false; gPos = 0; gLevel = gLevelT = 0; }
     }
 }
 
-bool musicBarOpen() { return gBar || gBarA.v > .02f; }
-bool musicListOpen() { return gList || gListA.v > .02f; }
+bool musicBarOpen() { return gBar; }
+bool musicListOpen() { return gList; }
+void musicScrollBy(float dy) { gScroll.t -= dy; }
+bool musicBarVisible() { return gBar || gBarA.v > .02f; }
 std::vector<long> musicSig() { return {gBar, gList, gF, gSel, gCur, gWant, P.shuffle, P.loop, P.vol, P.musicMuted, P.sfxMuted, gVolPop > 0}; }
 
-static void openList() { gList = true; gSel = std::max(0, gCur); requestBlur(); }
+static void openList() { gList = true; gSel = std::max(0, gCur); gSeen = -1; requestBlur(); }
 static void closeBar() { gBar = false; gVolPop = -1; }
 
 static void activate(int f) {
@@ -219,11 +247,12 @@ static void pickSong(int i) {
     if (i == gCur && gStarted) { if (!gWant || P.musicMuted) togglePlay(); return; }
     gWant = true;
     if (P.musicMuted) { P.musicMuted = false; savePrefs(); }
-    playTrack(i, .6f);
+    if (i != gCur) gFwd.clear();
+    go(i, 1, .6f, gHist);
 }
 
 bool musicPress(int b) {
-    // L/R = new page, so whatever player stuff is open gets out of the way and the page still changes
+    // L/R closes all this but still returns false, the page gotta change too
     if ((b == B_L || b == B_R) && (gList || gBar)) {
         gList = false;
         closeBar();
@@ -251,11 +280,10 @@ bool musicPress(int b) {
         else if (b == B_PLUS) { closeBar(); return false; }
         return true;
     }
-    if (b == B_ZR && !S.det && !S.pick) { gBar = true; gF = F_PLAY; return true; }
+    if (b == B_ZR && !S.det && !S.pick && !gTr.empty()) { gBar = true; gF = F_PLAY; return true; }
     return false;
 }
 
-// ------------------------------------------------------------------ drawing bits
 static void note(float x, float y, float s, Col c) {
     float r = s * .15f;
     circle(x + s * .27f, y + s * .8f, r, c);
@@ -303,7 +331,7 @@ static void glyph(int f, float cx, float cy, Col c) {
             break;
         case F_LOOP: {
             rring(cx - 8, cy - 6, 16, 12, 5, 2.2f, c);
-            rrect(cx + 1, cy - 8, 5, 5, 0, WHITE);   // cut a gap for the arrow head
+            rrect(cx + 1, cy - 8, 5, 5, 0, WHITE);
             tri(cx + 6, cy - 6, cx + 1, cy - 9.5f, cx + 1, cy - 2.5f, c);
             break;
         }
@@ -340,7 +368,6 @@ static void toggleBtn(float x, float y, float h, const char* label, bool on, boo
     text(st, 10, 1, tx + cw / 2, cy - lineH(10, 1) * .5f, WHITE, 1);
 }
 
-// ------------------------------------------------------------------ mini pill (lives in the dock row)
 const float MINI_W = 200, MINI_H = 52;
 void musicMini(float x, float y) {
     if (gTr.empty()) return;
@@ -358,7 +385,6 @@ void musicMini(float x, float y) {
     addHit(x, y, MINI_W, MINI_H, [] { if (gBar) closeBar(); else { gBar = true; gF = F_PLAY; } });
 }
 
-// ------------------------------------------------------------------ full bar
 void musicBarDraw(float dt) {
     gBarA.t = gBar ? 1.f : 0.f;
     gBarA.step(dt, 14);
@@ -366,7 +392,7 @@ void musicBarDraw(float dt) {
     const Track& t = gTr[std::max(0, gCur)];
     float k = clampf(gBarA.v, 0, 1), sa = gAlpha;
     gAlpha *= k;
-    if (gBar) addHit(0, 0, 1280, 720, [] { closeBar(); });   // tap anywhere else = close it
+    if (gBar) addHit(0, 0, 1280, 720, [] { closeBar(); });
 
     const float BW[F_N] = {38, 46, 38, 38, 38, 38, 38, togW("Music"), togW("SFX")};
     float bw = 0;
@@ -411,7 +437,6 @@ void musicBarDraw(float dt) {
         }
         if (foc) focusRing(x, by, w, h, f == F_PLAY ? h / 2 : 12, 4);
         if (f == F_VOL && (gVolPop > 0 || (foc && gBar))) {
-            // volume bubble above the button. up/down on the stick, or tap the track
             float px = x + w / 2 - 27, ph = 150, py = by - ph - 12;
             shadow(px, py, 54, ph, 16, 16, 6, .15f);
             rrect(px, py, 54, ph, 16, WHITE);
@@ -422,7 +447,7 @@ void musicBarDraw(float dt) {
             if (fh > 0) rgrad(tx, ty + th - fh, 8, fh, 4, hexc(0x22d3ee), hexc(0x8b5cf6), 0);
             circle(tx + 4, ty + th - fh, 7, WHITE);
             rring(tx - 3, ty + th - fh - 7, 14, 14, 7, 2.5f, hexc(0x8b5cf6));
-            if (gBar) addHit(px, py, 54, ph, [] {});   // eats taps so the bubble doesnt close the bar
+            if (gBar) addHit(px, py, 54, ph, [] {});
             for (int s = 0; s <= 10; s++) {
                 float yy = ty + th - th * s / 10.f - th / 20;
                 if (gBar) addHit(px, yy, 54, th / 10, [s] { P.vol = s * 10; gVolPop = 2.5f; savePrefs(); });
@@ -434,7 +459,6 @@ void musicBarDraw(float dt) {
     gAlpha = sa;
 }
 
-// ------------------------------------------------------------------ song list
 void musicListDraw(float dt) {
     gListA.t = gList ? 1.f : 0.f;
     gListA.step(dt, 11);
@@ -458,8 +482,8 @@ void musicListDraw(float dt) {
 
     int n = (int)gTr.size();
     const float RH = 62, GAP = 8, LY = Y + 104, LH = H - 104 - 62;
-    float want = gSel * (RH + GAP) - (LH - RH) / 2;
-    gScroll.t = clampf(want, 0, std::max(0.f, n * (RH + GAP) - GAP - LH + 8));
+    if (gSeen != gSel) { gSeen = gSel; gScroll.t = gSel * (RH + GAP) - (LH - RH) / 2; }
+    gScroll.t = clampf(gScroll.t, 0, std::max(0.f, n * (RH + GAP) - GAP - LH + 8));
     gScroll.step(dt, 12);
     clip(X + 14, LY - 6, W - 28, LH + 10);
     for (int i = 0; i < n; i++) {

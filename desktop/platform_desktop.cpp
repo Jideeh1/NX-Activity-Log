@@ -19,11 +19,14 @@ bool platInit() {
 }
 void platExit() {}
 bool platRunning() { return true; }
-int platUtcOffset() { return 8 * 3600; }
+int platUtcOffset(i64) { return 8 * 3600; }
+void platClockReset() {}
 i64 platNow() { return g_now; }
 int platBattery(bool* c) { if (c) *c = false; return 76; }
 bool platCanLaunch() { return true; }
-bool platLaunch(u64v, int) { return true; }
+bool platLaunch(u64v, const u64v*) { return true; }
+bool platPadOn(int) { return true; }
+int platPadLone(int) { return 0; }
 void platFontsExit() {}
 void platSetSelfPath(const char*) {}
 void platUpdateCheck(const std::string&, const std::string&) {}
@@ -33,6 +36,22 @@ void platUpdateFinish() {}
 std::vector<AlbumShot> platAlbumList(u64v) { return {}; }
 SDL_Surface* platAlbumThumb(const AlbumShot&) { return nullptr; }
 SDL_Surface* platAlbumImage(const AlbumShot&) { return nullptr; }
+float platVideoSeconds(const AlbumShot&) { return 0; }
+void platClipOpen(const AlbumShot&) {}
+void platClipClose() {}
+void platClipPause(bool) {}
+void platClipSeek(float) {}
+void platClipScrub(float) {}
+ClipNow platClipNow() { return ClipNow(); }
+SDL_Texture* platClipTex(SDL_Renderer*) { return nullptr; }
+void platFilmOpen(const AlbumShot&, int, int, float) {}
+void platFilmClose() {}
+int platFilmCount() { return 0; }
+SDL_Texture* platFilmTex(SDL_Renderer*, int) { return nullptr; }
+void platCutStart(const AlbumShot&, int, int) {}
+CutNow platCutNow() { return CutNow(); }
+void platCutStop() {}
+bool platCutDelete(const AlbumShot&) { return false; }
 void platSfxInit() {}
 void platSfx(int) {}
 void platSfxExit() {}
@@ -70,12 +89,12 @@ std::vector<TTF_Font*> platFallbackFonts(int pt) {
     static std::map<int, std::vector<TTF_Font*>> c;
     if (c.count(pt)) return c[pt];
     std::vector<TTF_Font*> v;
-    if (TTF_Font* f = TTF_OpenFont("/home/claude/activity-log/romfs/fonts/DejaVuSans-Bold.ttf", pt)) v.push_back(f);
+    if (TTF_Font* f = TTF_OpenFont("romfs/fonts/DejaVuSans-Bold.ttf", pt)) v.push_back(f);
     if (TTF_Font* f = TTF_OpenFont("/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf", pt)) v.push_back(f);
     return c[pt] = v;
 }
 SDL_Surface* platLoadAsset(const char* rel) {
-    std::string p = std::string("/home/claude/activity-log/romfs/") + rel;
+    std::string p = std::string("romfs/") + rel;
     return IMG_Load(p.c_str());
 }
 std::string platWriteText(const std::string& name, const std::string& text) {
@@ -87,7 +106,7 @@ std::string platWriteText(const std::string& name, const std::string& text) {
     return p;
 }
 
-// ---- sample data, same made up library as the html preview. none of these hours are real, relax
+// made up library, none of these hours r real, relax ka lang
 static i64 T(const char* s) {
     struct tm t; memset(&t, 0, sizeof(t));
     sscanf(s, "%d-%d-%d %d:%d", &t.tm_year, &t.tm_mon, &t.tm_mday, &t.tm_hour, &t.tm_min);
@@ -126,7 +145,7 @@ static void sessionsFor(RawUser& u, uint32_t seed) {
     }
 }
 
-std::vector<RawUser> platLoadUsers(const std::function<void(float)>& progress) {
+std::vector<RawUser> platLoadUsers(const std::function<void(float)>& progress, const std::function<bool(u64v)>& known) {
     std::vector<RawUser> us(3);
     us[0].name = "Jideeh";
     us[0].games = {
@@ -169,11 +188,16 @@ std::vector<RawUser> platLoadUsers(const std::function<void(float)>& progress) {
         G(0x01002DA013484000, "Tiny Tactics", 415, 26, "2025-07-02 21:00", "2026-10-18 22:30"),
         G(0x0100D2F00D5C0000, "Snow Peak Snowboard", 160, 14, "2026-01-21 10:00", "2026-02-15 11:00"),
         G(0x0100A5C00D162000, "Haunted Manor Mysteries", 95, 8, "2025-10-30 21:00", "2025-11-03 23:00")};
-    for (int i = 0; i < 3; i++) { sessionsFor(us[i], 1234 + i * 77); progress((i + 1) / 3.f); }
+    for (int i = 0; i < 3; i++) {
+        us[i].uid[0] = i + 1;
+        sessionsFor(us[i], 1234 + i * 77);
+        for (auto& g : us[i].games) if (known(g.id)) g.name.clear();
+        progress((i + 1) / 3.f);
+    }
     return us;
 }
 
-// ---- scripted run: ACTLOG_SCRIPT points at a file w/ lines like "wait 30", "press A", "tap 640 360", "shot /tmp/a.png"
+// ACTLOG_SCRIPT = a file w/ lines like "wait 30", "press A", "tap 640 360", "shot /tmp/a.png". then the app plays itself, parang multo
 bool deskSavePng(SDL_Renderer* r, const char* path, int w, int h);
 static std::vector<std::string> g_lines;
 static size_t g_pc = 0;

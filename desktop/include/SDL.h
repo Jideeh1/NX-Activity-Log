@@ -16,7 +16,7 @@ typedef struct SDL_Point { int x, y; } SDL_Point;
 typedef struct SDL_FPoint { float x, y; } SDL_FPoint;
 typedef struct SDL_Color { Uint8 r, g, b, a; } SDL_Color;
 typedef struct SDL_Vertex { SDL_FPoint position; SDL_Color color; SDL_FPoint tex_coord; } SDL_Vertex;
-typedef struct SDL_PixelFormat SDL_PixelFormat;
+typedef struct SDL_PixelFormat { Uint32 format; } SDL_PixelFormat;
 typedef struct SDL_BlitMap SDL_BlitMap;
 typedef struct SDL_Surface {
     Uint32 flags; SDL_PixelFormat* format; int w, h; int pitch; void* pixels; void* userdata;
@@ -47,7 +47,10 @@ typedef enum { SDL_FLIP_NONE = 0, SDL_FLIP_HORIZONTAL = 1, SDL_FLIP_VERTICAL = 2
 #define SDL_RENDERER_PRESENTVSYNC 0x4
 #define SDL_PIXELFORMAT_ABGR8888 0x16762004u
 #define SDL_PIXELFORMAT_ARGB8888 0x16362004u
+#define SDL_PIXELFORMAT_RGBA8888 0x16462004u
 #define SDL_PIXELFORMAT_RGBA32 SDL_PIXELFORMAT_ABGR8888
+#define SDL_TEXTUREACCESS_STATIC 0
+#define SDL_TEXTUREACCESS_TARGET 2
 #define SDL_HINT_RENDER_SCALE_QUALITY "SDL_RENDER_SCALE_QUALITY"
 
 typedef struct SDL_Keysym { SDL_Scancode scancode; SDL_Keycode sym; Uint16 mod; Uint32 unused; } SDL_Keysym;
@@ -88,11 +91,22 @@ int SDL_RenderCopyF(SDL_Renderer* r, SDL_Texture* t, const SDL_Rect* src, const 
 int SDL_RenderCopyExF(SDL_Renderer* r, SDL_Texture* t, const SDL_Rect* src, const SDL_FRect* dst, double angle, const SDL_FPoint* center, SDL_RendererFlip flip);
 int SDL_RenderGeometry(SDL_Renderer* r, SDL_Texture* t, const SDL_Vertex* v, int nv, const int* idx, int ni);
 int SDL_RenderSetClipRect(SDL_Renderer* r, const SDL_Rect* rect);
+void SDL_RenderGetClipRect(SDL_Renderer* r, SDL_Rect* rect);
+SDL_bool SDL_RenderIsClipEnabled(SDL_Renderer* r);
+SDL_bool SDL_IntersectRect(const SDL_Rect* a, const SDL_Rect* b, SDL_Rect* out);
+int SDL_RenderSetViewport(SDL_Renderer* r, const SDL_Rect* rect);
+void SDL_RenderGetViewport(SDL_Renderer* r, SDL_Rect* rect);
+int SDL_RenderCopy(SDL_Renderer* r, SDL_Texture* t, const SDL_Rect* src, const SDL_Rect* dst);
+SDL_Texture* SDL_CreateTexture(SDL_Renderer* r, Uint32 format, int access, int w, int h);
+SDL_Texture* SDL_GetRenderTarget(SDL_Renderer* r);
+int SDL_SetRenderTarget(SDL_Renderer* r, SDL_Texture* t);
 int SDL_RenderReadPixels(SDL_Renderer* r, const SDL_Rect* rect, Uint32 format, void* pixels, int pitch);
 SDL_Texture* SDL_CreateTextureFromSurface(SDL_Renderer* r, SDL_Surface* s);
 void SDL_DestroyTexture(SDL_Texture* t);
 int SDL_QueryTexture(SDL_Texture* t, Uint32* format, int* access, int* w, int* h);
+int SDL_UpdateTexture(SDL_Texture* t, const SDL_Rect* rect, const void* pixels, int pitch);
 int SDL_SetTextureBlendMode(SDL_Texture* t, SDL_BlendMode m);
+int SDL_GetTextureBlendMode(SDL_Texture* t, SDL_BlendMode* m);
 int SDL_SetTextureScaleMode(SDL_Texture* t, SDL_ScaleMode m);
 int SDL_SetTextureColorMod(SDL_Texture* t, Uint8 r, Uint8 g, Uint8 b);
 int SDL_SetTextureAlphaMod(SDL_Texture* t, Uint8 a);

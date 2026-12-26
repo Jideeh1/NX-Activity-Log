@@ -1,5 +1,4 @@
-// self updater. asks github for the newest release, grabs the .nro, and swaps it in when the app closes.
-// cant swap it while running cuz romfs (music, fonts) is literally being read out of that file rn
+// cant swap the nro live, romfs (music, fonts) is literally being read out of it. so that waits till platExit closes it
 #ifdef __SWITCH__
 #include "platform.h"
 
@@ -10,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <strings.h>
 #include <sys/stat.h>
 #include <thread>
 
@@ -19,10 +19,15 @@ static std::thread g_th;
 static std::atomic<bool> g_stop(false);
 static std::string g_self = "sdmc:/switch/activity-log.nro", g_url;
 static bool g_net = false;
-static bool g_fake = false;   // debug_update file = pretend theres a new version, nothing real gets touched
+static bool g_fake = false;
+static std::atomic<u32> g_dns(0);
 
 static const char* DIR_ = "sdmc:/switch/activity-log";
-static std::string tmpPath() { return std::string(DIR_) + "/update.nro"; }
+// never the file we're running from. a leftover update.nro shows up in the homebrew menu, somebody WILL open it
+static std::string tmpPath() {
+    std::string p = std::string(DIR_) + "/update.nro";
+    return strcasecmp(p.c_str(), g_self.c_str()) ? p : std::string(DIR_) + "/update2.nro";
+}
 
 void platSetSelfPath(const char* p) {
     if (p && !strncmp(p, "sdmc:/", 6)) g_self = p;
@@ -48,11 +53,15 @@ static size_t toFile(char* p, size_t n, size_t k, void* ud) {
 }
 static int onProgress(void*, curl_off_t total, curl_off_t now, curl_off_t, curl_off_t) {
     if (g_stop) return 1;
-    if (total > 0) {
-        std::lock_guard<std::mutex> l(g_mx);
-        g_info.progress = (float)now / (float)total;
-    }
+    std::lock_guard<std::mutex> l(g_mx);
+    if (total > 0 && g_info.state == UPD_DOWNLOADING) g_info.progress = (float)now / (float)total;
     return 0;
+}
+
+// onProgress can stop everything but a name lookup, only the console can cut that one off. n a handle is good for ONE lookup, github sends us to a 2nd server so thats 2
+static int onLookup(void*, void*, void*) {
+    g_dns = resolverGetCancelHandle();
+    return g_stop ? 1 : 0;
 }
 
 static CURL* easy(const std::string& url) {
@@ -60,28 +69,60 @@ static CURL* easy(const std::string& url) {
     if (!c) return nullptr;
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_USERAGENT, "NX-Activity-Log-updater");
-    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);   // release assets bounce to githubs file cdn
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 20L);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, onProgress);
+    curl_easy_setopt(c, CURLOPT_RESOLVER_START_FUNCTION, onLookup);
     return c;
 }
+static CURLcode run(CURL* c) {
+    CURLcode rc = g_stop ? CURLE_ABORTED_BY_CALLBACK : curl_easy_perform(c);
+    g_dns = 0;
+    return rc;
+}
 
-// tiny json picker. github's reply is big but we only need 3 strings out of it, no need for a whole parser lol
+static int hex4(const std::string& j, size_t i) {
+    if (i + 4 > j.size()) return -1;
+    int v = 0;
+    for (size_t k = i; k < i + 4; k++) {
+        if (!isxdigit((unsigned char)j[k])) return -1;
+        v = v * 16 + (j[k] <= '9' ? j[k] - '0' : (j[k] | 32) - 'a' + 10);
+    }
+    return v;
+}
+static void addUtf8(std::string& o, int c) {
+    if (c < 0x80) { o += (char)c; return; }
+    int n = c < 0x800 ? 1 : c < 0x10000 ? 2 : 3;
+    o += (char)((n == 1 ? 0xc0 : n == 2 ? 0xe0 : 0xf0) | (c >> (6 * n)));
+    while (n--) o += (char)(0x80 | ((c >> (6 * n)) & 63));
+}
+
 static std::string jsonStr(const std::string& j, size_t from, const char* key, size_t* at = nullptr) {
     std::string k = std::string("\"") + key + "\"";
     size_t p = j.find(k, from);
     if (p == std::string::npos) return "";
-    p = j.find(':', p + k.size());
-    if (p == std::string::npos) return "";
-    p = j.find('"', p);
-    if (p == std::string::npos) return "";
+    p = j.find_first_not_of(" \t\r\n:", p + k.size());
+    if (p == std::string::npos || j[p] != '"') return "";
     std::string out;
     for (size_t i = p + 1; i < j.size(); i++) {
         char c = j[i];
         if (c == '"') { if (at) *at = i; return out; }
         if (c == '\\' && i + 1 < j.size()) {
             char e = j[++i];
-            out += e == 'n' ? '\n' : e == 't' ? ' ' : e == 'r' ? '\r' : e;
+            if (e == 'u') {
+                int v = hex4(j, i + 1), lo;
+                if (v < 0) continue;
+                i += 4;
+                if (v >= 0xd800 && v < 0xdc00 && !j.compare(i + 1, 2, "\\u") && (lo = hex4(j, i + 3)) >= 0xdc00 && lo < 0xe000) {
+                    v = 0x10000 + ((v - 0xd800) << 10) + (lo - 0xdc00);
+                    i += 6;
+                }
+                if (v && (v < 0xd800 || v > 0xdfff)) addUtf8(out, v);
+            } else out += e == 'n' ? '\n' : e == 't' ? ' ' : e == 'r' ? '\r' : e;
         } else out += c;
     }
     return "";
@@ -101,8 +142,7 @@ static bool newer(const std::string& a, const std::string& b) {
     return false;
 }
 
-// drop a file called debug_update in sdmc:/switch/activity-log/ to see the popup w/o a real release.
-// first line = the tag (v1.3.0 if empty), the rest = the notes. delete the file to turn it off
+// a file called debug_update next to settings.txt = pretend theres an update. line 1 is the tag, the rest is the notes
 static bool fakeCheck(const std::string& current) {
     FILE* f = fopen((std::string(DIR_) + "/debug_update").c_str(), "rb");
     if (!f) return false;
@@ -129,6 +169,7 @@ static bool fakeCheck(const std::string& current) {
 
 void platUpdateCheck(const std::string& repo, const std::string& current) {
     remove((tmpPath() + ".part").c_str());
+    remove(tmpPath().c_str());
     if (fakeCheck(current)) return;
     {
         std::lock_guard<std::mutex> l(g_mx);
@@ -145,9 +186,9 @@ void platUpdateCheck(const std::string& repo, const std::string& current) {
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, toString);
         curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
         curl_easy_setopt(c, CURLOPT_TIMEOUT, 20L);
-        CURLcode rc = curl_easy_perform(c);
+        CURLcode rc = run(c);
         curl_easy_cleanup(c);
-        // offline, rate limited, no release yet... whatever it is, no popup. nobody wants an error on launch
+        // offline, rate limited, no release yet... kahit ano pa yan, no popup. nobody wants an error on launch
         if (rc != CURLE_OK) { setState(UPD_NONE); return; }
         std::string tag = jsonStr(body, 0, "tag_name");
         std::string url;
@@ -166,12 +207,22 @@ void platUpdateCheck(const std::string& repo, const std::string& current) {
     });
 }
 
+// real nros have "NRO0" at 0x10, a 404 page wont. and what's on the card has to be as long as what came in
+static bool looksRight(const std::string& path, curl_off_t len) {
+    char magic[4] = {0};
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    bool ok = !fseek(f, 0x10, SEEK_SET) && fread(magic, 1, 4, f) == 4 && !memcmp(magic, "NRO0", 4);
+    ok = ok && !fseek(f, 0, SEEK_END) && (curl_off_t)ftell(f) == len;
+    fclose(f);
+    return ok;
+}
+
 void platUpdateDownload() {
     if (platUpdateInfo().state != UPD_AVAILABLE) return;
     if (g_th.joinable()) g_th.join();
     setState(UPD_DOWNLOADING);
     if (g_fake) {
-        // fake download: just walk the bar to 100 so the whole flow can be checked
         g_th = std::thread([] {
             for (int i = 1; i <= 40 && !g_stop; i++) {
                 svcSleepThread(60000000ULL);
@@ -185,49 +236,48 @@ void platUpdateDownload() {
     g_th = std::thread([] {
         mkdir("sdmc:/switch", 0777);
         mkdir(DIR_, 0777);
-        std::string part = tmpPath() + ".part";
+        std::string tmp = tmpPath(), part = tmp + ".part";
         FILE* f = fopen(part.c_str(), "wb");
         if (!f) { setState(UPD_FAILED, "Couldn't write to the SD card"); return; }
         CURL* c = easy(g_url);
         CURLcode rc = CURLE_FAILED_INIT;
+        curl_off_t got = 0;
         if (c) {
             curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, toFile);
             curl_easy_setopt(c, CURLOPT_WRITEDATA, f);
-            curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-            curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, onProgress);
-            rc = curl_easy_perform(c);
+            rc = run(c);
+            curl_easy_getinfo(c, CURLINFO_SIZE_DOWNLOAD_T, &got);
             curl_easy_cleanup(c);
         }
-        fclose(f);
-        // sanity check before we trust it: real nros have "NRO0" at 0x10. a 404 page or half a file wont
-        char magic[4] = {0};
-        bool ok = rc == CURLE_OK;
-        if (ok && (f = fopen(part.c_str(), "rb"))) {
-            fseek(f, 0x10, SEEK_SET);
-            ok = fread(magic, 1, 4, f) == 4 && !memcmp(magic, "NRO0", 4);
-            fclose(f);
-        } else ok = false;
+        // a full card can say yes to every write n only complain in fclose. plastik
+        bool wrote = !fclose(f) && rc != CURLE_WRITE_ERROR;
+        bool ok = wrote && rc == CURLE_OK && looksRight(part, got);
+        if (ok) {
+            remove(tmp.c_str());
+            ok = wrote = !rename(part.c_str(), tmp.c_str());
+        }
         if (!ok) {
             remove(part.c_str());
-            setState(UPD_FAILED, g_stop ? "" : "The download didn't finish");
+            setState(UPD_FAILED, g_stop ? "" : wrote ? "The download didn't finish" : "Couldn't write to the SD card");
             return;
         }
-        remove(tmpPath().c_str());
-        rename(part.c_str(), tmpPath().c_str());
         setState(UPD_READY);
     });
 }
 
-// called from platExit after romfs is closed, so nothing holds the old nro open anymore
 void platUpdateFinish() {
     g_stop = true;
+    while (u32 h = g_dns) { resolverCancel(h); svcSleepThread(50000000ULL); }
     if (g_th.joinable()) g_th.join();
     if (g_net) { curl_global_cleanup(); socketExit(); g_net = false; }
     if (platUpdateInfo().state != UPD_READY || g_fake) return;
     std::string old = g_self + ".old";
-    remove(old.c_str());
-    if (rename(g_self.c_str(), old.c_str()) != 0) remove(g_self.c_str());
+    struct stat st;
+    if (!stat(g_self.c_str(), &st)) {
+        remove(old.c_str());
+        if (rename(g_self.c_str(), old.c_str()) != 0) return;   // old app beats no app
+    }
     if (rename(tmpPath().c_str(), g_self.c_str()) == 0) remove(old.c_str());
-    else rename(old.c_str(), g_self.c_str());   // put the old one back, better than no app at all
+    else rename(old.c_str(), g_self.c_str());
 }
 #endif

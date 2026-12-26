@@ -5,7 +5,6 @@
 
 static float midY(float y, float h, int pt, int kind = 1) { return y + h / 2 - lineH(pt, kind) * .5f; }
 
-// =================================================================== game sheet
 static Anim detIn, detStep;
 static int detGi = 0;
 
@@ -21,13 +20,17 @@ void openDet(int gi, const std::vector<int>& list) {
     detStep.set(0);
 }
 void closeDet() { S.det = false; S.hist = false; S.alb = false; S.av = false; detIn.t = 0; }
+// no fade on purpose: game list got swapped (other user, refresh) n fading out drew old indexes on the new one. crash agad
+void dropDet() { closeDet(); detIn.set(0); detStep.set(0); S.dl.clear(); detGi = 0; histDrop(); }
 int detGame() { return detGi; }
-// refresh rebuilt the game list, so point the sheet at wherever this game landed now
-void detRebind(int gi) {
+float detShown() { return clampf(detIn.v, 0, 1); }
+void detRebind(int gi, const std::vector<u64v>& ids) {
     S.dl.clear();
-    for (int i = 0; i < (int)U().games.size(); i++) S.dl.push_back(i);
-    S.di = gi;
+    S.di = 0;
     detGi = gi;
+    for (u64v id : ids)
+        for (int i = 0; i < (int)U().games.size(); i++)
+            if (U().games[i].id == id) { if (i == gi) S.di = (int)S.dl.size(); S.dl.push_back(i); }
 }
 static void stepDet(int d) {
     int n = (int)S.dl.size();
@@ -38,7 +41,6 @@ static void stepDet(int d) {
     detStep.t = 0;
 }
 
-// sheet focus: 0 play, 1 album, 2 the 14 day card (opens history)
 static void detAct() {
     if (S.df == 0) launchGame(detGi);
     else if (S.df == 1) openAlb();
@@ -56,6 +58,7 @@ void detPress(int b) {
     else if (b == B_DOWN) stepDet(1);
     else if (b == B_A) detAct();
     else if (b == B_X) exportCsv();
+    else if (b == B_MINUS || b == B_STICK) openPick();
     else if (b == B_PLUS) { closeDet(); S.bye = true; }
     else if (b == B_L || b == B_R) { closeDet(); setView(S.view + (b == B_R ? 1 : -1)); }
 }
@@ -65,7 +68,8 @@ void detDraw(float dt) {
     detStep.step(dt, 10);
     if (detIn.v < .01f && !S.det) return;
     User& u = U();
-    if (detGi >= (int)u.games.size()) { S.det = false; return; }
+    int gn = (int)u.games.size();
+    if (detGi < 0 || detGi >= gn) { dropDet(); return; }
     Game& g = u.games[detGi];
     float k = clampf(detIn.v, 0, 1), sa = gAlpha;
     gAlpha = k;
@@ -79,8 +83,8 @@ void detDraw(float dt) {
     int n = (int)S.dl.size();
     float sh = detStep.v * 140;
     if (n > 1) {
-        Game& pv = u.games[S.dl[(S.di + n - 1) % n]];
-        Game& nx = u.games[S.dl[(S.di + 1) % n]];
+        Game& pv = u.games[std::min(S.dl[(S.di + n - 1) % n], gn - 1)];
+        Game& nx = u.games[std::min(S.dl[(S.di + 1) % n], gn - 1)];
         float sa2 = gAlpha;
         gAlpha = k * .9f;
         framed(pv.icon, pv.col, pv.ini, 126, 82 + sh + oy, 116, 116, 10);
@@ -103,7 +107,6 @@ void detDraw(float dt) {
     rrect(cx, py, pw, 38, 19, WHITE);
     rring(cx, py, pw, 38, 19, 2.5f, hexc(INK));
     text("Playtime:", 15, 1, cx + 16, midY(py, 38, 15), hexc(INK));
-    // tag hugs the right edge w/ the same 5px gap top, bottom n right. floating in the middle looked off
     float tx = cx + pw - 5 - tw;
     rrect(tx, py + 5, tw, 28, 14, hexc(INK));
     text(dur(g.mins), 15, 1, tx + 14, midY(py, 38, 15), WHITE);
@@ -117,7 +120,6 @@ void detDraw(float dt) {
     btGlyph("A", bx + bw - 30, bmid - 10.5f, withA(WHITE, .9f));
     addHit(bx, py, bw, bh, [] { S.df = 0; launchGame(detGi); });
     if (S.df == 0) focusRing(bx, py, bw, bh, 19, 5);
-    // album pill right of play, w a lil count badge
     int nShots = albCount(g.id);
     std::string cnt = nShots < 0 ? "…" : std::to_string(nShots);
     float alw = textW("Album", 16, 1), cnw = textW(cnt, 12, 1) + 14;
@@ -133,7 +135,7 @@ void detDraw(float dt) {
     if (S.df == 1) focusRing(ax, py, aw, bh, 19, 5);
 
     float cy = 232 + oy, cwid = 164;
-    std::string L1[3] = {"Launches", "Average session", "Share of all play"};
+    std::string L1[3] = {"Launches", "Average per launch", "Share of all play"};
     char share[16];
     snprintf(share, sizeof(share), "%.1f%%", u.totMins ? 100.f * g.mins / u.totMins : 0.f);
     std::string V1[3] = {num(g.launches), g.launches ? dur(g.mins / (int)g.launches) : "–", share};
@@ -166,7 +168,6 @@ void detDraw(float dt) {
         mx = std::max(mx, m14[i]);
     }
     text("Last 14 days · " + std::to_string(days) + (days == 1 ? " day, " : " days, ") + dur(tot) + (days ? "" : "  " + EMO.at("sleep")), 12, 1, cx + 20, ly + 18, hexc(MUTE));
-    // the whole card is a button into the full history now
     {
         float hlw = textW("Full history", 12, 1);
         Col hc = hexc(S.df == 2 ? 0x7c3aed : MUTE);
@@ -259,11 +260,10 @@ void detDraw(float dt) {
     gAlpha = sa;
 }
 
-// =================================================================== user picker
 static Anim pickIn;
 static const char* PEMO[6] = {"(=^･ω･^=)", "(っ˘ω˘ς)", "ヽ(＾▽＾)ノ", "(｡･ω･)ﾉﾞ", "(≧▽≦)", "(*￣▽￣)ﾉ"};
 
-// white halo + a soft drop shadow so text still reads on top of the blurry background
+// 8 white copies for the halo + a soft shadow, or nobody can read it on top of the blur
 static void softText(const std::string& s, int pt, float x, float y, Col c, int align, float maxW = 0) {
     float sa = gAlpha;
     gAlpha = sa * .16f;
@@ -273,6 +273,7 @@ static void softText(const std::string& s, int pt, float x, float y, Col c, int 
     gAlpha = sa;
     text(s, pt, 1, x, y, c, align, maxW);
 }
+float pickShown() { return pickIn.v; }
 void openPick() { S.pick = true; S.pickSel = gUi; pickIn.t = 1; requestBlur(); }
 void pickPress(int b) {
     int n = (int)gUsers.size();
@@ -285,7 +286,9 @@ void pickPress(int b) {
         S.pick = false;
         pickIn.t = 0;
         if (changed) {
-            S.of = 0; S.rk = 0; S.rb = -1; S.cd = -1; S.det = false;
+            S.rk = 0; S.back = 0; S.rb = -1; S.cd = -1;
+            ovReset();
+            dropDet();
             setView(S.view);
             toast("Hi, " + U().name + "! " + EMO.at("hi"));
         }
@@ -296,7 +299,6 @@ void pickDraw(float dt) {
     if (pickIn.v < .01f) return;
     float k = clampf(pickIn.v, 0, 1), sa = gAlpha;
     gAlpha = k;
-    // the blur is a frozen snapshot from when the picker opened, not live. nobody can tell, and its way cheaper
     if (gBlurTex) {
         img(gBlurTex, 0, 0, 1280, 720);
         rrect(0, 0, 1280, 720, 0, withA(hexc(0xf3f4f8), .45f));
@@ -304,7 +306,7 @@ void pickDraw(float dt) {
     softText("Who's checking in?", 36, 640, 178, hexc(INK), 1);
     softText(EMO.at("hi"), 17, 640, 236, hexc(MUTE), 1);
     int n = (int)gUsers.size();
-    float sp = 240, x0 = 640 - (n - 1) * sp / 2;
+    float sp = std::min(240.f, 1080.f / std::max(1, n - 1)), x0 = 640 - (n - 1) * sp / 2;   // 8 users max on a switch, dapat kasya lahat
     for (int i = 0; i < n; i++) {
         User& u = gUsers[i];
         bool sel = i == S.pickSel;
@@ -313,15 +315,16 @@ void pickDraw(float dt) {
         if (u.avatar) img(u.avatar, cx - 56, cy - 56, 112, 112, sel ? 1 : .85f);
         else {
             circle(cx, cy, 56, mixc(u.col, WHITE, sel ? 0 : .25f));
-            text(u.name.substr(0, 1), 46, 1, cx, cy - lineH(46, 1) * .5f, WHITE, 1);
+            text(firstChar(u.name), 46, 1, cx, cy - lineH(46, 1) * .5f, WHITE, 1);
         }
         rring(cx - 56, cy - 56, 112, 112, 56, 4, WHITE);
         if (sel) focusRing(cx - 56, cy - 56, 112, 112, 56, 6);
-        softText(u.name, 20, cx, cy + 74, hexc(sel ? INK : MUTE), 1, 220);
+        softText(u.name, 20, cx, cy + 74, hexc(sel ? INK : MUTE), 1, std::min(220.f, sp - 14));
         softText(dur(u.totMins) + " played", 13, cx, cy + 104, hexc(MUTE), 1);
         softText(PEMO[i % 6], 14, cx, cy + 128, hexc(MUTE), 1);
         int idx = i;
-        addHit(cx - 100, cy - 70, 200, 220, [idx] { S.pickSel = idx; pickPress(B_A); });
+        float hw = std::min(100.f, sp / 2);
+        addHit(cx - hw, cy - 70, hw * 2, 220, [idx] { S.pickSel = idx; pickPress(B_A); });
     }
     float hw = 0;
     std::vector<std::pair<std::string, std::string>> H = {{"◀▶", "Choose"}, {"A", "Select"}, {"B", "Cancel"}};
@@ -330,11 +333,15 @@ void pickDraw(float dt) {
     shadow(hx - 20, 628, hw + 18, 46, 23, 14, 4, .08f);
     rrect(hx - 20, 628, hw + 18, 46, 23, withA(WHITE, .85f));
     rring(hx - 20, 628, hw + 18, 46, 23, 2, WHITE);
-    for (auto& h : H) hx += hintItem(h.first, h.second, hx, 640, hexc(INK)) + 22;
+    for (auto& h : H) {
+        float iw = hintItem(h.first, h.second, hx, 640, hexc(INK));
+        int b = h.first == "A" ? B_A : B_B;
+        if (h.first != "◀▶") addHit(hx - 8, 628, iw + 16, 46, [b] { pickPress(b); });
+        hx += iw + 22;
+    }
     gAlpha = sa;
 }
 
-// =================================================================== launch
 static float launchT = -1;
 static int launchGi = 0;
 void launchGame(int gi) {
@@ -365,7 +372,7 @@ void launchDraw(float dt) {
     gAlpha = sa;
     if (launchT > 1.8f && S.launching) {
         S.launching = false;
-        if (platLaunch(g.id, gUi)) quitApp();
+        if (platLaunch(g.id, u.uid)) quitApp();
         else { launchT = -1; toast("Couldn't start the game " + EMO.at("none")); }
     }
 }

@@ -1,5 +1,9 @@
 #ifdef __SWITCH__
-#include "platform.h"
+#include "cut.h"
+#include "playlog.h"
+#ifndef APP_VERSION_STR
+#define APP_VERSION_STR "dev"
+#endif
 
 #include <switch.h>
 #include <SDL_image.h>
@@ -8,18 +12,24 @@
 #include <mpg123.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <sys/stat.h>
 #include <dirent.h>
 #include <strings.h>
 #include <vector>
 
 static bool g_pl = false, g_romfs = false, g_psm = false, g_caps = false;
-static int  g_utcOffset = 0;
 
 bool platInit() {
+    appletLockExit();   // closing from the home menu has to wait for us now, 15s tops, so no half written files
     g_romfs = R_SUCCEEDED(romfsInit());
     g_pl = R_SUCCEEDED(plInitialize(PlServiceType_User));
     g_psm = R_SUCCEEDED(psmInitialize());
@@ -31,13 +41,6 @@ bool platInit() {
     if (R_FAILED(nsInitialize())) return false;
     if (R_FAILED(pdmqryInitialize())) return false;
 
-    u64 now = 0;
-    if (R_SUCCEEDED(timeGetCurrentTime(TimeType_Default, &now))) {
-        TimeCalendarTime cal;
-        TimeCalendarAdditionalInfo info;
-        memset(&info, 0, sizeof(info));
-        if (R_SUCCEEDED(timeToCalendarTimeWithMyRule(now, &cal, &info))) g_utcOffset = info.offset;
-    }
     return true;
 }
 
@@ -50,14 +53,38 @@ void platExit() {
     if (g_pl) plExit();
     if (g_romfs) romfsExit();
     platUpdateFinish();
+    appletUnlockExit();
 }
 
 bool platRunning() { return appletMainLoop(); }
 
-int platUtcOffset() { return g_utcOffset; }
+static u32 padStyle(int pad) { return hidGetNpadStyleSet(pad ? HidNpadIdType_No2 : HidNpadIdType_No1); }
+bool platPadOn(int pad) { return padStyle(pad) || (!pad && hidGetNpadStyleSet(HidNpadIdType_Handheld)); }
+int platPadLone(int pad) {
+    u32 st = padStyle(pad);
+    return st & HidNpadStyleTag_NpadJoyRight ? 2 : st & HidNpadStyleTag_NpadJoyLeft ? 1 : 0;
+}
 
-// the ui asks for the time + battery literally every frame. thats 3 ipc calls x 60fps for a clock
-// that changes once a minute. nah. we cache it for a sec, nobody's gonna notice
+// utc offset, asked per day cuz summer time moves it. on a hiccup the last answer stays, not everybody lives in iceland
+static std::map<i64, int> g_offs;
+static int askOffset(i64 t) {
+    static int good = 0;
+    TimeCalendarTime cal;
+    TimeCalendarAdditionalInfo info;
+    memset(&info, 0, sizeof(info));
+    if (t > 0 && R_SUCCEEDED(timeToCalendarTimeWithMyRule((u64)t, &cal, &info))) good = info.offset;
+    return good;
+}
+int platUtcOffset(i64 t) {
+    auto day = [](i64 d) {
+        auto it = g_offs.find(d);
+        return it != g_offs.end() ? it->second : g_offs[d] = askOffset(d * 86400);
+    };
+    int a = day(t / 86400), b = day(t / 86400 + 1);
+    return a == b ? a : askOffset(t);
+}
+void platClockReset() { g_offs.clear(); }
+
 i64 platNow() {
     static u64 last = 0;
     static i64 cached = 0;
@@ -88,25 +115,19 @@ int platBattery(bool* charging) {
     return pct;
 }
 
-static std::vector<AccountUid> g_uids;
-
 static bool isApp() {
     AppletType t = appletGetAppletType();
     return t == AppletType_Application || t == AppletType_SystemApplication;
 }
 
-// opened from the album we're a library applet, which cant start games itself. but on 11.0.0+ we can ask
-// the home menu to do it for us thru the general channel. so no more holding R on a game, yey
+// opened from the album we're only a library applet, so we ask the home menu to start the game. works on 11.0.0+ lang
 bool platCanLaunch() { return isApp() || hosversionAtLeast(11, 0, 0); }
 
-bool platLaunch(u64v appId, int user) {
+bool platLaunch(u64v appId, const u64v id[2]) {
     if (isApp()) return R_SUCCEEDED(appletRequestLaunchApplication(appId, NULL));
-    AccountUid uid = {};
-    if (user >= 0 && user < (int)g_uids.size()) uid = g_uids[user];
+    AccountUid uid = {{id[0], id[1]}};
     return R_SUCCEEDED(libappletRequestToLaunchApplication(appId, uid, NULL, 0, 0));
 }
-
-// ------------------------------------------------------------------ fonts
 
 static std::map<int, TTF_Font*> g_fonts;
 static std::map<int, std::vector<TTF_Font*>> g_fallback;
@@ -140,14 +161,13 @@ std::vector<TTF_Font*> platFallbackFonts(int pt) {
     std::vector<TTF_Font*> v;
     if (TTF_Font* f = sharedFont(PlSharedFontType_Standard, pt)) v.push_back(f);
     if (TTF_Font* f = TTF_OpenFont("romfs:/fonts/DejaVuSans-Bold.ttf", pt)) v.push_back(f);
-    if (TTF_Font* f = sharedFont(PlSharedFontType_KO, pt)) v.push_back(f);
-    if (TTF_Font* f = sharedFont(PlSharedFontType_ChineseSimplified, pt)) v.push_back(f);
+    for (PlSharedFontType t : {PlSharedFontType_KO, PlSharedFontType_ChineseSimplified, PlSharedFontType_ExtChineseSimplified, PlSharedFontType_ChineseTraditional})
+        if (TTF_Font* f = sharedFont(t, pt)) v.push_back(f);
     cache[pt] = v;
     return v;
 }
 
-// this was THE quit crash: ttf keeps the romfs font files open, romfsExit pulls the rug, then exit() tries
-// to flush them and boom, data abort. close em ourselves while everything still exists
+// close em before romfsExit pulls the rug, or exit() tries to flush dead font files n its a data abort. THE quit crash btw
 void platFontsExit() {
     for (auto& f : g_fonts) if (f.second) TTF_CloseFont(f.second);
     for (auto& v : g_fallback) for (TTF_Font* f : v.second) if (f) TTF_CloseFont(f);
@@ -163,16 +183,21 @@ SDL_Surface* platLoadAsset(const char* rel) {
 std::string platWriteText(const std::string& fileName, const std::string& text) {
     mkdir("sdmc:/switch", 0777);
     mkdir("sdmc:/switch/activity-log", 0777);
-    std::string path = "sdmc:/switch/activity-log/" + fileName;
-    FILE* f = fopen(path.c_str(), "wb");
+    std::string path = "sdmc:/switch/activity-log/" + fileName, tmp = path + ".tmp";
+    // new file first, swap after. full card or dead battery halfway = the old one lives. platReadText checks the .tmp too
+    FILE* f = fopen(tmp.c_str(), "wb");
     if (!f) return "";
-    fwrite(text.data(), 1, text.size(), f);
-    fclose(f);
-    return path;
+    bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
+    if (fclose(f) != 0) ok = false;
+    if (!ok) { remove(tmp.c_str()); return ""; }
+    remove(path.c_str());
+    return rename(tmp.c_str(), path.c_str()) == 0 ? path : "";
 }
 
 std::string platReadText(const std::string& fileName) {
-    FILE* f = fopen(("sdmc:/switch/activity-log/" + fileName).c_str(), "rb");
+    std::string path = "sdmc:/switch/activity-log/" + fileName;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) f = fopen((path + ".tmp").c_str(), "rb");
     if (!f) return "";
     std::string s;
     char buf[1024];
@@ -182,9 +207,8 @@ std::string platReadText(const std::string& fileName) {
     return s;
 }
 
-// ------------------------------------------------------------------ sfx + music
-
 static bool g_audio = false, g_sfxMuted = false;
+static int g_rate = 0;
 static Mix_Chunk* g_chunk[3] = {nullptr, nullptr, nullptr};
 
 static bool exists(const std::string& p) {
@@ -192,8 +216,7 @@ static bool exists(const std::string& p) {
     return stat(p.c_str(), &st) == 0;
 }
 
-// mixer 2.0.4 only takes wav/ogg as a chunk, NOT mp3. so we decode the mp3 ourselves w/ mpg123 (already
-// linked for the music anyway) and hand the mixer raw pcm in whatever format the device runs at
+// mixer 2.0.4 wont take mp3 as a sound effect (ang arte), so we decode it n hand over raw pcm in the device's own format
 static Mix_Chunk* mp3Chunk(const std::string& path) {
     mpg123_init();
     int err = 0;
@@ -230,7 +253,7 @@ static Mix_Chunk* mp3Chunk(const std::string& path) {
     else cvt.len_cvt = cvt.len;
     Mix_Chunk* c = Mix_QuickLoad_RAW(cvt.buf, (Uint32)cvt.len_cvt);
     if (!c) { SDL_free(cvt.buf); return nullptr; }
-    c->allocated = 1;   // so Mix_FreeChunk frees our buffer too
+    c->allocated = 1;
     return c;
 }
 
@@ -251,6 +274,9 @@ void platSfxInit() {
     Mix_Init(MIX_INIT_MP3);
     if (Mix_OpenAudio(48000, AUDIO_S16SYS, 2, 1024) != 0) return;
     g_audio = true;
+    int hz = 0, ch = 0;
+    Uint16 fmt = 0;
+    if (Mix_QuerySpec(&hz, &fmt, &ch) && fmt == AUDIO_S16SYS && ch == 2) g_rate = hz;
     Mix_AllocateChannels(8);
     static const char* names[3] = {"hover", "select", "play"};
     for (int i = 0; i < 3; i++) g_chunk[i] = loadSfx(names[i]);
@@ -259,7 +285,7 @@ void platSfxInit() {
 
 void platSfx(int which) {
     if (!g_audio || g_sfxMuted || which < 0 || which > 2) return;
-    if (g_chunk[which]) Mix_PlayChannel(which, g_chunk[which], 0);   // own channel each, so hover spam just restarts itself instead of stacking into soup
+    if (g_chunk[which]) Mix_PlayChannel(which, g_chunk[which], 0);
 }
 
 void platSfxMute(bool m) { g_sfxMuted = m; }
@@ -281,8 +307,7 @@ std::vector<std::string> platMusicList() {
     return g_tracks;
 }
 
-// mixer 2.0.4 cant tell us how long a song is, so we read it off the first frame ourselves.
-// vbr files carry a Xing/Info frame count, cbr ones we just do size / bitrate. close enough for a progress bar
+// mixer 2.0.4 cant say how long a song is either. vbr files carry a frame count (Xing/Info), the rest is size / bitrate
 float platMusicSeconds(int i) {
     if (i < 0 || i >= (int)g_tracks.size()) return 0;
     FILE* f = fopen(("romfs:/music/" + g_tracks[i] + ".mp3").c_str(), "rb");
@@ -296,7 +321,7 @@ float platMusicSeconds(int i) {
     size_t p = 0;
     if (n > 10 && !memcmp(b.data(), "ID3", 3)) p = 10 + ((b[6] & 127) << 21 | (b[7] & 127) << 14 | (b[8] & 127) << 7 | (b[9] & 127));
     long tagEnd = (long)p;
-    if (p >= n) {   // tag bigger than what we read (embedded cover art lol), grab the bit after it
+    if (p >= n) {
         f = fopen(("romfs:/music/" + g_tracks[i] + ".mp3").c_str(), "rb");
         if (!f) return 0;
         fseek(f, (long)p, SEEK_SET);
@@ -310,7 +335,7 @@ float platMusicSeconds(int i) {
     for (; p + 4 < n; p++) {
         if (b[p] != 0xFF || (b[p + 1] & 0xE0) != 0xE0) continue;
         int ver = (b[p + 1] >> 3) & 3, layer = (b[p + 1] >> 1) & 3, bri = b[p + 2] >> 4, sri = (b[p + 2] >> 2) & 3;
-        if (ver == 1 || layer != 1 || bri == 0 || bri == 15 || sri == 3) continue;   // layer 3 only, anything else is a false sync
+        if (ver == 1 || layer != 1 || bri == 0 || bri == 15 || sri == 3) continue;
         bool v1 = ver == 3;
         int sr = SR[sri] >> (ver == 3 ? 0 : ver == 2 ? 1 : 2);
         int kbps = v1 ? BR1[bri] : BR2[bri];
@@ -346,8 +371,15 @@ void platMusicPause(bool p) {
 bool platMusicEnded() { return g_songOn && !Mix_PlayingMusic(); }
 void platMusicVolume(float v) { if (g_audio) Mix_VolumeMusic((int)(MIX_MAX_VOLUME * std::min(1.f, std::max(0.f, v)) + .5f)); }
 
+static std::atomic<u64> g_until{~0ULL};
 void platSfxExit() {
+    clipClose(true);
+    filmClose(true);
+    platCutStop();
+    g_until = armGetSystemTick() + armNsToTicks(3000000000ULL);
+    cutStop(true);
     if (!g_audio) return;
+    Mix_SetPostMix(nullptr, nullptr);
     Mix_HaltChannel(-1);
     Mix_HaltMusic();
     if (g_song) Mix_FreeMusic(g_song);
@@ -357,9 +389,8 @@ void platSfxExit() {
     Mix_CloseAudio();
     Mix_Quit();
     g_audio = false;
+    g_rate = 0;
 }
-
-// ------------------------------------------------------------------ data
 
 static bool saneUtf8(const char* s, size_t n) {
     size_t i = 0;
@@ -374,10 +405,8 @@ static bool saneUtf8(const char* s, size_t n) {
     return i > 0;
 }
 
-// hos 21+ said "what if the game titles were zipped". so for some games (botw w/ the switch 2 update, etc)
-// lang[] is just raw deflate garbage and you get alien runes on screen. byte 0x3215 == 1 means compressed:
-// u16 size at the very start, then raw deflate (no zlib header, hence -15), unpacks to 32 entries not 16.
-// we inflate it back into the normal 16 slots so nacpGetLanguageEntry works like nothing happened. sana all ganon kadali
+// fw 21+ zips the titles of some games, so lang[] is alien runes till u unpack it. byte 0x3215 == 1 means zipped
+// starts w/ a u16 size, then raw deflate (no zlib header, hence the -15). unpacks to 32 entries, not 16. sana all
 static void unpackTitles(NacpStruct* nacp) {
     u8* raw = (u8*)nacp;
     if (raw[0x3215] != 1) return;
@@ -421,9 +450,25 @@ static std::string titleOf(NacpStruct* nacp) {
     return "";
 }
 
-struct App { u64 id; std::string name; SDL_Surface* icon; };
+struct App { u64 id = 0; std::string name; bool named = false; SDL_Surface* icon = nullptr; };
 
-static std::vector<App> loadApps(const std::function<void(float)>& progress) {
+// cache first, cuz on fw 20+ the Storage path is slowww n the home menu already cached basically everything
+static bool appInfo(App& a, NsApplicationControlData* ctrl, bool cacheOnly) {
+    char idbuf[24];
+    snprintf(idbuf, sizeof(idbuf), "%016llX", (unsigned long long)a.id);
+    a.name = idbuf;
+    u64 size = 0;
+    if (!ctrl) return false;
+    if (R_FAILED(nsGetApplicationControlData(NsApplicationControlSource_CacheOnly, a.id, ctrl, sizeof(NsApplicationControlData), &size)) &&
+        (cacheOnly || R_FAILED(nsGetApplicationControlData(NsApplicationControlSource_Storage, a.id, ctrl, sizeof(NsApplicationControlData), &size)))) return false;
+    if (size > sizeof(NacpStruct)) a.icon = IMG_Load_RW(SDL_RWFromConstMem(ctrl->icon, (int)(size - sizeof(NacpStruct))), 1);
+    std::string t = titleOf(&ctrl->nacp);
+    if (t.empty()) return false;
+    a.name = t;
+    return a.named = true;
+}
+
+static std::vector<App> loadApps(const std::function<void(float)>& progress, const std::function<bool(u64v)>& known) {
     std::vector<App> apps;
     NsApplicationControlData* ctrl = (NsApplicationControlData*)malloc(sizeof(NsApplicationControlData));
     std::vector<NsApplicationRecord> recs;
@@ -438,22 +483,8 @@ static std::vector<App> loadApps(const std::function<void(float)>& progress) {
     for (size_t i = 0; i < recs.size(); i++) {
         App a;
         a.id = recs[i].application_id;
-        a.icon = nullptr;
-        char idbuf[24];
-        snprintf(idbuf, sizeof(idbuf), "%016llX", (unsigned long long)a.id);
-        a.name = idbuf;
-        u64 size = 0;
-        // cache first cuz on fw 20+ the Storage path is slowww. home menu already cached basically everything
-        bool got = ctrl && (R_SUCCEEDED(nsGetApplicationControlData(NsApplicationControlSource_CacheOnly, a.id, ctrl, sizeof(NsApplicationControlData), &size)) ||
-                            R_SUCCEEDED(nsGetApplicationControlData(NsApplicationControlSource_Storage, a.id, ctrl, sizeof(NsApplicationControlData), &size)));
-        if (got) {
-            std::string t = titleOf(&ctrl->nacp);
-            if (!t.empty()) a.name = t;
-            if (size > sizeof(NacpStruct)) {
-                size_t isz = size - sizeof(NacpStruct);
-                a.icon = IMG_Load_RW(SDL_RWFromConstMem(ctrl->icon, (int)isz), 1);
-            }
-        }
+        if (known(a.id)) a.named = true;
+        else appInfo(a, ctrl, false);
         apps.push_back(a);
         progress(0.1f + 0.4f * (i + 1) / std::max<size_t>(1, recs.size()));
     }
@@ -461,160 +492,241 @@ static std::vector<App> loadApps(const std::function<void(float)>& progress) {
     return apps;
 }
 
+// the play log keeps every id w/ its two halves swapped. ewan ko rin
 static u64 swapWords(const u32* w) { return ((u64)w[0] << 32) | w[1]; }
 
 static bool sameUid(const AccountUid& a, const AccountUid& b) { return a.uid[0] == b.uid[0] && a.uid[1] == b.uid[1]; }
+static AccountUid uidOf(const PdmPlayEvent& e) { AccountUid u; u.uid[0] = swapWords(&e.event_data.account.uid[0]); u.uid[1] = swapWords(&e.event_data.account.uid[2]); return u; }
 
-// pdm only gives a flat event log, so we play detective: who signed in, which game got focus, when it lost focus.
-// a "session" = in focus -> out of focus/exit/sleep. anything over 16h is the log being weird, we yeet it
-static std::vector<std::pair<AccountUid, Session>> loadSessions(const std::function<void(float)>& progress) {
-    std::vector<std::pair<AccountUid, Session>> out;
-    s32 total = 0, first = 0, last = 0;
-    if (R_FAILED(pdmqryGetAvailablePlayEventRange(&total, &first, &last)) || total <= 0) return out;
-
-    const s32 CHUNK = 512;
-    PdmPlayEvent* ev = (PdmPlayEvent*)malloc(sizeof(PdmPlayEvent) * CHUNK);
-    if (!ev) return out;
-
-    std::vector<AccountUid> open;
-    bool active = false;
-    Session cur;
-    std::vector<AccountUid> curUsers;
-    // sleep mid game -> wake up. pdm logs the power change but the game never gets a fresh "in focus",
-    // so everything after waking used to just vanish (thats where ur missing minutes went). we remember
-    // what was on screen when it slept and pick it back up on the next power event w/ the other value
-    bool napping = false;
-    Session napSes;
-    std::vector<AccountUid> napUsers;
-    u8 napVal = 0;
-
-    auto finish = [&](i64 t) {
-        if (!active) return;
-        active = false;
-        cur.end = t;
-        if (cur.end > cur.start && cur.end - cur.start < 16 * 3600)
-            for (auto& u : curUsers) out.push_back({u, cur});
-    };
-
-    s32 idx = first;
-    while (idx <= last) {
-        s32 got = 0;
-        if (R_FAILED(pdmqryQueryPlayEvent(idx, ev, CHUNK, &got)) || got <= 0) break;
-        for (s32 i = 0; i < got; i++) {
-            const PdmPlayEvent& e = ev[i];
-            i64 t = (i64)e.timestamp_user;
-            if (e.play_event_type == PdmPlayEventType_Account) {
-                AccountUid u;
-                u.uid[0] = swapWords(&e.event_data.account.uid[0]);
-                u.uid[1] = swapWords(&e.event_data.account.uid[2]);
-                u8 type = e.event_data.account.type;
-                if (type == 0) {
-                    bool have = false;
-                    for (auto& o : open) if (sameUid(o, u)) have = true;
-                    if (!have) open.push_back(u);
-                    if (active) {
-                        bool in = false;
-                        for (auto& o : curUsers) if (sameUid(o, u)) in = true;
-                        if (!in) curUsers.push_back(u);
-                    }
-                } else if (type == 1) {
-                    open.erase(std::remove_if(open.begin(), open.end(), [&](const AccountUid& o) { return sameUid(o, u); }), open.end());
-                }
-            } else if (e.play_event_type == PdmPlayEventType_Applet) {
-                if (e.event_data.applet.applet_id != 0x01) continue;
-                napping = false;
-                u64 pid = swapWords(e.event_data.applet.program_id);
-                u8 et = e.event_data.applet.event_type;
-                if (et == 0 || et == 2) {
-                    if (active && cur.app == pid) continue;
-                    finish(t);
-                    if (open.empty()) continue;
-                    active = true;
-                    cur = Session();
-                    cur.app = pid;
-                    cur.start = t;
-                    curUsers = open;
-                } else {
-                    if (active && cur.app == pid) finish(t);
-                    if (et == 1 || et == 5 || et == 6) open.clear();
-                }
-            } else if (e.play_event_type == PdmPlayEventType_PowerStateChange) {
-                u8 v = e.event_data.power_state_change.value;
-                if (active) {
-                    napping = true;
-                    napSes = cur;
-                    napUsers = curUsers;
-                    napVal = v;
-                    finish(t);
-                } else if (napping && v != napVal) {
-                    napping = false;
-                    active = true;
-                    cur = Session();
-                    cur.app = napSes.app;
-                    cur.start = t;
-                    curUsers = napUsers;
-                }
-            } else if (e.play_event_type == PdmPlayEventType_Initialize) {
-                finish(t);
-                napping = false;
-            }
-        }
-        idx += got;
-        progress(0.5f + 0.45f * (float)(idx - first) / (float)std::max<s32>(1, last - first));
+struct LogDump {
+    FILE* f = nullptr;
+    std::vector<AccountUid> who;
+    LogDump() {
+        if (!exists("sdmc:/switch/activity-log/debug_log")) return;
+        f = fopen("sdmc:/switch/activity-log/play-log.csv", "wb");
+        if (!f) return;
+        setvbuf(f, NULL, _IOFBF, 0x10000);
+        u32 v = hosversionGet();
+        u64 un = 0, nn = 0;
+        timeGetCurrentTime(TimeType_UserSystemClock, &un);
+        timeGetCurrentTime(TimeType_NetworkSystemClock, &nn);
+        fprintf(f, "app %s, firmware %u.%u.%u, now user %llu net %llu\nindex,type,event,id,applet,policy,user,net,steady\n", APP_VERSION_STR,
+                HOSVER_MAJOR(v), HOSVER_MINOR(v), HOSVER_MICRO(v), (unsigned long long)un, (unsigned long long)nn);
     }
-    free(ev);
-    return out;
+    ~LogDump() { if (f) fclose(f); }
+    int user(const AccountUid& u) {
+        for (size_t i = 0; i < who.size(); i++) if (sameUid(who[i], u)) return (int)i + 1;
+        who.push_back(u);
+        return (int)who.size();
+    }
+    void row(s32 idx, const PdmPlayEvent& e) {
+        if (!f) return;
+        const char* type = "?";
+        char id[24] = "";
+        int ev = -1, applet = -1, policy = -1;
+        if (e.play_event_type == PdmPlayEventType_Applet) {
+            type = "game"; ev = e.event_data.applet.event_type; applet = e.event_data.applet.applet_id; policy = e.event_data.applet.log_policy;
+            snprintf(id, sizeof(id), "%016llX", (unsigned long long)swapWords(e.event_data.applet.program_id));
+        } else if (e.play_event_type == PdmPlayEventType_Account) {
+            type = "user"; ev = e.event_data.account.type;
+            snprintf(id, sizeof(id), "u%d", user(uidOf(e)));
+        } else if (e.play_event_type == PdmPlayEventType_PowerStateChange) { type = "power"; ev = e.event_data.power_state_change.value; }
+        else if (e.play_event_type == PdmPlayEventType_OperationModeChange) { type = "dock"; ev = e.event_data.operation_mode_change.value; }
+        else if (e.play_event_type == PdmPlayEventType_Initialize) type = "init";
+        fprintf(f, "%d,%s,%d,%s,%d,%d,%lld,%lld,%lld\n", (int)idx, type, ev, id, applet, policy, (long long)e.timestamp_user, (long long)e.timestamp_network, (long long)e.timestamp_steady);
+    }
+    void totals(const std::vector<PlayTotal>& t, bool popups) {
+        if (!f) return;
+        fprintf(f, "popups count,%d\n", popups);
+        for (auto& x : t) fprintf(f, "total,u%d,%016llX,%lld\n", user(AccountUid{{x.uid[0], x.uid[1]}}), (unsigned long long)x.app, (long long)x.secs);
+    }
+};
+
+static void toPlay(const PdmPlayEvent& e, PlayEvent& p) {
+    p.kind = PK_ALIVE;
+    p.at.user = (i64)e.timestamp_user;
+    p.at.net = (i64)e.timestamp_network;
+    p.at.steady = (i64)e.timestamp_steady;
+    if (e.play_event_type == PdmPlayEventType_Applet) {
+        const auto& a = e.event_data.applet;
+        if (a.applet_id == AppletId_SystemAppletMenu && a.event_type == PdmAppletEventType_InFocus) { p.kind = PK_HOME; return; }
+        // real games only, n only the entries nintendo counts for its own totals
+        if (a.applet_id != AppletId_application || a.log_policy != PdmPlayLogPolicy_All) return;
+        p.app = swapWords(a.program_id);
+        switch (a.event_type) {
+            case PdmAppletEventType_Launch: p.kind = PK_LAUNCH; break;
+            case PdmAppletEventType_InFocus: p.kind = PK_FOCUS; break;
+            // two kinds of out of focus: the plain one = keyboard n friends on top, the 4 = home or sleep
+            case PdmAppletEventType_OutOfFocus: p.kind = PK_COVER; break;
+            case PdmAppletEventType_OutOfFocus4: p.kind = PK_BLUR; break;
+            case PdmAppletEventType_Exit: case PdmAppletEventType_Exit5: case PdmAppletEventType_Exit6: p.kind = PK_EXIT; break;
+        }
+    } else if (e.play_event_type == PdmPlayEventType_Account) {
+        if (e.event_data.account.type > 1) return;
+        AccountUid u = uidOf(e);
+        p.uid[0] = u.uid[0];
+        p.uid[1] = u.uid[1];
+        p.kind = e.event_data.account.type ? PK_LOGOUT : PK_LOGIN;
+    } else if (e.play_event_type == PdmPlayEventType_PowerStateChange) {
+        // anything past 3 = half awake in the middle of the night to update stuff, nobody's playing
+        static const int k[4] = {PK_BOOT, PK_OFF, PK_SLEEP, PK_WAKE};
+        if (e.event_data.power_state_change.value <= 3) p.kind = k[e.event_data.power_state_change.value];
+    } else if (e.play_event_type == PdmPlayEventType_Initialize) p.kind = PK_BOOT;
 }
 
-// ------------------------------------------------------------------ album
+struct Sessions { std::vector<PlayStretch> strict, thru; };
+static Sessions loadSessions(const std::function<void(float)>& progress, LogDump& dump) {
+    s32 total = 0, first = 0, last = 0;
+    if (R_FAILED(pdmqryGetAvailablePlayEventRange(&total, &first, &last))) total = first = last = 0;
+    std::vector<PdmPlayEvent> ev(512);
+    PlayLog strict(false), thru(true);
+    s32 idx = 0, got = 0, bite = 512, hop = 1, end = std::max(total, last + 1);
+    // the range is just a hint. positions count from 0, n "first" is plan b kasi on some firmwares that number goes nowhere
+    bool zero = first <= 0;
+    for (int t = 0; t < 3 && !zero; t++) {
+        if (t) svcSleepThread(50000000ULL);
+        zero = R_SUCCEEDED(pdmqryQueryPlayEvent(0, ev.data(), 1, &got)) && got > 0;
+    }
+    if (!zero) { idx = first; end = std::max(end, first + total); }
+    while (true) {
+        bool ok = false;
+        // oldest first, so giving up on a hiccup eats the NEWEST days. retry, smaller bites, then hop over the rotten entry
+        for (int t = 0; t < (bite == 512 ? 3 : 1) && !ok; t++) {
+            if (t) svcSleepThread(50000000ULL);
+            got = 0;
+            ok = R_SUCCEEDED(pdmqryQueryPlayEvent(idx, ev.data(), bite, &got)) && (got > 0 || idx >= total);   // "here u go: nothing" halfway thru isnt ok
+        }
+        if (!ok) {
+            if (idx >= end) break;
+            if (bite > 1) { bite = bite > 16 ? 16 : 1; continue; }
+            strict.add(PlayEvent());
+            thru.add(PlayEvent());
+            idx += hop;
+            hop = std::min(hop * 2, 512);
+            continue;
+        }
+        if (got <= 0) break;
+        for (s32 i = 0; i < got; i++) {
+            PlayEvent p;
+            dump.row(idx + i, ev[i]);
+            toPlay(ev[i], p);
+            strict.add(p);
+            thru.add(p);
+        }
+        idx += got;
+        hop = 1;
+        if (bite < 512) bite = bite == 1 ? 16 : 512;
+        progress(0.5f + 0.45f * std::min(1.f, (float)idx / (float)std::max<s32>(1, end)));
+    }
+    return Sessions{strict.finish(), thru.finish()};
+}
 
-// the whole album gets listed once (nand + sd) n then filtered per game. listing is one ipc call per storage, ez
+static const std::string CUTDIR = "sdmc:/switch/activity-log/clips", CUTS = CUTDIR + "/";
 static std::vector<CapsAlbumEntry> g_album;
-static bool g_albumRead = false;
+static std::set<std::string> g_cuts;
+static std::mutex g_albumM;
+static void readAlbum() {
+    static std::mutex one;
+    std::lock_guard<std::mutex> only(one);
+    if (!g_caps) return;
+    std::vector<CapsAlbumEntry> all;
+    bool bad = false;
+    const u8 both = CapsAlbumFileContentsFlag_ScreenShot | CapsAlbumFileContentsFlag_Movie;
+    bool ex = hosversionAtLeast(5, 0, 0);
+    for (CapsAlbumStorage st : {CapsAlbumStorage_Nand, CapsAlbumStorage_Sd}) {
+        bool mounted = false;
+        if (R_FAILED(capsaIsAlbumMounted(st, &mounted))) bad = true;
+        if (!mounted) continue;
+        u64 n = 0, got = 0;
+        if (R_FAILED(ex ? capsaGetAlbumFileCountEx0(st, both, &n) : capsaGetAlbumFileCount(st, &n))) { bad = true; continue; }
+        if (!n) continue;
+        std::vector<CapsAlbumEntry> buf(n);
+        if (R_SUCCEEDED(ex ? capsaGetAlbumFileListEx0(st, both, &got, buf.data(), n) : capsaGetAlbumFileList(st, &got, buf.data(), n)))
+            all.insert(all.end(), buf.begin(), buf.begin() + std::min(got, n));
+        else bad = true;
+    }
+    std::lock_guard<std::mutex> lk(g_albumM);
+    if (!bad || all.size() > g_album.size()) g_album.swap(all);
+}
 
-static i64 civilDays(int y, int m, int d) {
-    y -= m <= 2;
-    i64 era = (y >= 0 ? y : y - 399) / 400;
-    unsigned yoe = (unsigned)(y - era * 400), doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + (i64)doe - 719468;
+static void readCuts() {
+    static bool swept = false;
+    std::vector<std::string> half;
+    std::lock_guard<std::mutex> lk(g_albumM);
+    g_cuts.clear();
+    if (DIR* d = opendir(CUTDIR.c_str())) {
+        while (dirent* e = readdir(d)) {
+            CutFile c;
+            std::string p = CUTS + e->d_name;
+            if (cutRead(CUTS, p, c)) g_cuts.insert(p);
+            else if (!swept && cutHalf(CUTS, p)) half.push_back(p);
+        }
+        closedir(d);
+    }
+    for (auto& p : half) remove(p.c_str());
+    swept = true;
+}
+
+static CapsAlbumFileId shotId(const AlbumShot& s) { CapsAlbumFileId f; memcpy(&f, s.id, sizeof(f)); return f; }
+static AlbumShot shotOf(const CapsAlbumFileId& f) {
+    AlbumShot s;
+    s.video = f.content == CapsAlbumFileContents_Movie || f.content == CapsAlbumFileContents_ExtraMovie;
+    const CapsAlbumFileDateTime& d = f.datetime;
+    s.t = civilDays(d.year, d.month, d.day) * 86400 + d.hour * 3600 + d.minute * 60 + d.second;
+    memcpy(s.id, &f, std::min(sizeof(s.id), sizeof(f)));
+    return s;
+}
+
+struct Task {
+    AlbumShot mine, theirs;
+    std::string src, log;
+    double len = 0;
+    u64 since = 0;
+    bool seen = false;
+    std::atomic<bool> ours{false}, album{false}, gone{false}, told{false};
+};
+static std::shared_ptr<Task> g_task;
+
+static double since(u64 tick) { return armTicksToNs(armGetSystemTick() - tick) / 1e9; }
+static std::string code(Result rc) {
+    char s[32];
+    snprintf(s, sizeof(s), "%04u-%04u", 2000 + R_MODULE(rc), R_DESCRIPTION(rc));
+    return R_SUCCEEDED(rc) ? "ok" : s;
+}
+static void tell(Task& t, const std::string& how) {
+    if (t.told.exchange(true) || !exists("sdmc:/switch/activity-log/debug_log")) return;
+    FILE* f = fopen("sdmc:/switch/activity-log/cut-log.txt", "ab");
+    if (!f) return;
+    u32 v = hosversionGet();
+    fprintf(f, "app %s, firmware %u.%u.%u, %s: %s", APP_VERSION_STR, HOSVER_MAJOR(v), HOSVER_MINOR(v), HOSVER_MICRO(v), t.mine.path.c_str() + CUTS.size(), t.log.c_str());
+    if (t.ours) fprintf(f, "%sour own %s in %.1fs", t.log.empty() ? "" : ", then ", how.c_str(), since(t.since));
+    fprintf(f, "\n");
+    fclose(f);
+}
+static void cutSeen(int state) {
+    if (!g_task || g_task->seen || state == CUT_BUSY) return;
+    Task& t = *g_task;
+    t.seen = true;
+    if (state == CUT_DONE) { std::lock_guard<std::mutex> lk(g_albumM); g_cuts.insert(t.mine.path); }
+    if (t.ours || t.album) tell(t, state == CUT_DONE ? "ok" : state == CUT_FAILED ? "failed" + cutWhy() : "stopped");
 }
 
 std::vector<AlbumShot> platAlbumList(u64v appId) {
     std::vector<AlbumShot> out;
-    if (!g_caps) return out;
-    if (!g_albumRead) {
-        g_albumRead = true;
-        for (CapsAlbumStorage st : {CapsAlbumStorage_Nand, CapsAlbumStorage_Sd}) {
-            bool mounted = false;
-            if (R_FAILED(capsaIsAlbumMounted(st, &mounted)) || !mounted) continue;
-            u64 n = 0;
-            if (R_FAILED(capsaGetAlbumFileCount(st, &n)) || !n) continue;
-            std::vector<CapsAlbumEntry> buf(n);
-            u64 got = 0;
-            if (R_SUCCEEDED(capsaGetAlbumFileList(st, &got, buf.data(), n))) g_album.insert(g_album.end(), buf.begin(), buf.begin() + std::min(got, n));
-        }
-    }
-    for (auto& e : g_album) {
-        const CapsAlbumFileId& f = e.file_id;
-        if (f.application_id != appId) continue;
-        if (f.content != CapsAlbumFileContents_ScreenShot && f.content != CapsAlbumFileContents_ExtraScreenShot) continue;
-        AlbumShot s;
-        // album stamps r already console local time, so this is our "local seconds" straight up
-        const CapsAlbumFileDateTime& d = f.datetime;
-        s.t = civilDays(d.year, d.month, d.day) * 86400 + d.hour * 3600 + d.minute * 60 + d.second;
-        memcpy(s.id, &f, std::min(sizeof(s.id), sizeof(f)));
-        out.push_back(s);
-    }
-    std::stable_sort(out.begin(), out.end(), [](const AlbumShot& a, const AlbumShot& b) { return a.t > b.t; });
+    cutSeen(cutNow().state);
+    std::lock_guard<std::mutex> lk(g_albumM);
+    for (auto& e : g_album)
+        if (e.file_id.application_id == appId && e.file_id.content <= CapsAlbumFileContents_ExtraMovie) out.push_back(shotOf(e.file_id));
+    cutList(out, CUTS, appId, g_cuts);
     return out;
 }
 
 static SDL_Surface* albumLoad(const AlbumShot& s, bool thumb) {
     if (!g_caps) return nullptr;
-    CapsAlbumFileId f;
-    memcpy(&f, s.id, sizeof(f));
+    CapsAlbumFileId f = shotId(s);
     u64 fsz = 0;
-    if (R_FAILED(capsaGetAlbumFileSize(&f, &fsz)) || !fsz) fsz = 0x80000;
+    if (s.video) fsz = 0x100000;
+    else if (R_FAILED(capsaGetAlbumFileSize(&f, &fsz)) || !fsz) fsz = 0x80000;
     int W = thumb ? 320 : 1280, H = thumb ? 180 : 720;
     size_t isz = (size_t)W * H * 4;
     void* pix = malloc(isz);
@@ -633,23 +745,325 @@ static SDL_Surface* albumLoad(const AlbumShot& s, bool thumb) {
     free(pix);
     return out;
 }
-SDL_Surface* platAlbumThumb(const AlbumShot& s) { return albumLoad(s, true); }
-SDL_Surface* platAlbumImage(const AlbumShot& s) { return albumLoad(s, false); }
+static SDL_Surface* albumJpeg(const AlbumShot& s) {
+    std::vector<u8> b(0x20000);
+    CapsAlbumFileId f = shotId(s);
+    u64 n = 0;
+    if (!g_caps || R_FAILED(capsaLoadAlbumFileThumbnail(&f, &n, b.data(), b.size())) || !n) return nullptr;
+    return IMG_Load_RW(SDL_RWFromConstMem(b.data(), (int)std::min<u64>(n, b.size())), 1);
+}
 
-std::vector<RawUser> platLoadUsers(const std::function<void(float)>& progress) {
+// the console only hands out clips in whole 256k blocks. sound n picture live in different ones, so 3 stay in memory
+struct Clip {
+    static const u64 BLK = 0x40000;
+    inline static std::mutex door;
+    inline static int in = 0;
+    u64 st = 0, size = 0;
+    bool ok = false;
+    struct { u64 at = ~0ULL; std::vector<u8> b; } blk[3];
+    int turn = 0;
+    // libnx sets up its movie stuff on the first open n doesnt expect 2 of us at once. n the console says no to a 5th one, so pila muna till one of ours closes
+    explicit Clip(const AlbumShot& s) {
+        CapsAlbumFileId f = shotId(s);
+        const u64 end = armGetSystemTick() + armNsToTicks(400000000ULL);
+        while (g_caps && hosversionAtLeast(4, 0, 0)) {
+            {
+                std::lock_guard<std::mutex> lk(door);
+                ok = R_SUCCEEDED(capsaOpenAlbumMovieStream(&st, &f));
+                in += ok;
+                if (ok || !in || armGetSystemTick() > end) break;
+            }
+            svcSleepThread(30000000ULL);
+        }
+        if (ok && R_FAILED(capsaGetAlbumMovieStreamSize(st, &size))) size = 0;
+    }
+    ~Clip() {
+        if (!ok) return;
+        capsaCloseAlbumMovieStream(st);
+        std::lock_guard<std::mutex> lk(door);
+        in--;
+    }
+    Clip(const Clip&) = delete;
+    Clip& operator=(const Clip&) = delete;
+    bool read(u64 off, void* out, size_t n) {
+        if (!ok || off > size || n > size - off) return false;
+        u8* o = (u8*)out;
+        while (n) {
+            u64 b = off / BLK * BLK, got = 0;
+            int i = 0;
+            while (i < 3 && blk[i].at != b) i++;
+            if (i == 3) {
+                i = turn = (turn + 1) % 3;
+                blk[i].at = ~0ULL;
+                try { blk[i].b.resize(BLK); } catch (...) { return false; }
+                if (R_FAILED(capsaReadMovieDataFromAlbumMovieReadStream(st, (s64)b, blk[i].b.data(), BLK, &got))) return false;
+                blk[i].at = b;
+            }
+            size_t k = std::min<size_t>(n, (size_t)(BLK - (off - b)));
+            memcpy(o, &blk[i].b[off - b], k);
+            o += k; off += k; n -= k;
+        }
+        return true;
+    }
+    SDL_Surface* still() {
+        u64 n = 0, got = 0;
+        if (!ok || R_FAILED(capsaGetAlbumMovieReadStreamImageDataSize(st, &n)) || !n || n > 0x400000) return nullptr;
+        std::vector<u8> b(n);
+        if (R_FAILED(capsaReadImageDataFromAlbumMovieReadStream(st, 0, b.data(), b.size(), &got)) || !got) return nullptr;
+        return IMG_Load_RW(SDL_RWFromConstMem(b.data(), (int)std::min<u64>(got, n)), 1);
+    }
+};
+
+struct AlbumClip : ClipFile {
+    Clip c;
+    explicit AlbumClip(const AlbumShot& s) : c(s) {}
+    int64_t size() override { return c.ok ? (int64_t)c.size : 0; }
+    bool read(int64_t off, void* out, size_t n) override { return c.read((u64)off, out, n); }
+};
+static std::function<std::unique_ptr<ClipFile>()> opener(const AlbumShot& s) {
+    return [s]() -> std::unique_ptr<ClipFile> { return s.path.empty() ? std::unique_ptr<ClipFile>(new AlbumClip(s)) : cutOpen(s.path); };
+}
+float platVideoSeconds(const AlbumShot& s) { return mp4Seconds(*opener(s)()); }
+
+static bool g_clip = false;
+static std::string g_clipPath, g_filmPath;
+static void SDLCALL clipSound(void*, Uint8* s, int len) { clipMix((int16_t*)s, len / 4); }
+enum { AWAKE_CLIP = 1, AWAKE_CUT = 2 };
+static void stayAwake(int who, bool on) {
+    static int was = 0;
+    int now = on ? was | who : was & ~who;
+    if (!now != !was) appletSetMediaPlaybackState(now != 0);
+    was = now;
+}
+void platClipOpen(const AlbumShot& s) {
+    static bool hooked = false;
+    platClipClose();
+    if (g_rate && !hooked) { hooked = true; Mix_SetPostMix(clipSound, nullptr); }
+    clipOpen(opener(s), g_rate);
+    g_clip = true;
+    g_clipPath = s.path;
+}
+void platClipClose() {
+    if (!g_clip) return;
+    g_clip = false;
+    clipClose(false);
+    stayAwake(AWAKE_CLIP, false);
+}
+void platClipPause(bool p) { clipPause(p); }
+void platClipSeek(float sec) { clipSeek(sec); }
+void platClipScrub(float sec) { clipScrub(sec); }
+ClipNow platClipNow() {
+    ClipNow n = clipNow();
+    stayAwake(AWAKE_CLIP, n.state == CLIP_LOADING || n.state == CLIP_PLAYING);
+    return n;
+}
+SDL_Texture* platClipTex(SDL_Renderer* r) { return clipTexture(r); }
+
+void platFilmOpen(const AlbumShot& s, int w, int h, float at) {
+    filmOpen(opener(s), w, h, at);
+    g_filmPath = s.path;
+}
+void platFilmClose() { filmClose(false); }
+int platFilmCount() { return filmCount(); }
+SDL_Texture* platFilmTex(SDL_Renderer* r, int i) { return filmTexture(r, i); }
+
+// same steps as grcTrimGameMovie in libnx. but that one waits FOREVER when the recorder is busy, n it frees the 32mb while the console might still have it = crash. so may sarili tayo, n if that memory never comes back then sayang, its just gone
+static bool consoleCut(const AlbumShot& s, int from, int to, Task& t) {
+    const u64 t0 = armGetSystemTick(), SEC = 1000000000ULL;
+    to = std::min(to, (int)(platVideoSeconds(s) * 2 + .1f));
+    t.log = "console not asked";
+    if (from < 0 || from >= to) return false;
+    const CapsAlbumFileId src = shotId(s);
+    GrcGameMovieId id;
+    memset(&id, 0, sizeof(id));
+    id.file_id = src;
+    const struct { s32 from, to; GrcGameMovieId id; } what = {from, to, id};
+    const struct { s32 w, h; } size = {1280, 720};
+    TransferMemory mem;
+    Service srv;
+    Event over;
+    memset(&mem, 0, sizeof(mem));
+    memset(&srv, 0, sizeof(srv));
+    memset(&over, 0, sizeof(over));
+    Handle h = INVALID_HANDLE;
+    Result rc = 0;
+    std::string steps;
+    auto did = [&](const char* step, Result r) {
+        steps += (steps.empty() ? "" : ", ") + (step + (" " + code(r)));
+        return R_SUCCEEDED(rc = r);
+    };
+    auto late = [&](double secs) { return since(t0) > secs || armGetSystemTick() > g_until; };
+
+    SDL_Surface* pic = filmStill(opener(s), from * .5, size.w, size.h);
+    const bool hold = hosversionAtLeast(5, 0, 0) && !t.gone && did("reserve", appletReserveResourceForMovieOperation());
+    bool ok = R_SUCCEEDED(rc) && !t.gone && did("memory", tmemCreate(&mem, 0x2000000, Perm_None));
+    if (ok) {
+        while (R_VALUE(rc = appletCreateGameMovieTrimmer(&srv, &mem)) == MAKERESULT(212, 4) && !late(4) && !t.gone) svcSleepThread(SEC / 10);
+        ok = did("create", rc);
+    }
+    if (ok && pic) did("picture", serviceDispatchIn(&srv, 20, size,
+        .buffer_attrs = { SfBufferAttr_HipcMapTransferAllowsNonSecure | SfBufferAttr_HipcMapAlias | SfBufferAttr_In },
+        .buffers = { { pic->pixels, (size_t)size.w * size.h * 4 } }));
+    ok = ok && did("event", serviceDispatch(&srv, 10, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &h));
+    if (ok) eventLoadRemote(&over, h, false);
+    if (ok && !t.gone && did("begin", serviceDispatchIn(&srv, 1, what))) {
+        while (R_VALUE(rc = eventWait(&over, SEC / 10)) == KERNELRESULT(TimedOut) && !late(30)) {}
+        ok = did("wait", rc) && did("end", serviceDispatchOut(&srv, 2, id));
+    } else ok = false;
+    eventClose(&over);
+    serviceClose(&srv);
+    tmemCloseHandle(&mem);
+    for (int i = 0; mem.src_addr && i < 40; i++) {
+        MemoryInfo m;
+        u32 page = 0;
+        if (R_SUCCEEDED(svcQueryMemory(&m, &page, (u64)mem.src_addr)) && m.perm == Perm_Rw) tmemClose(&mem);
+        else svcSleepThread(SEC / 40);
+    }
+    if (hold) appletUnreserveResourceForMovieOperation();
+    if (pic) SDL_FreeSurface(pic);
+
+    bool found = false;
+    for (int i = 0; ok && !found && i < 5 && g_until == ~0ULL; i++) {
+        if (i) svcSleepThread(SEC / 5);
+        readAlbum();
+        std::lock_guard<std::mutex> lk(g_albumM);
+        for (auto& e : g_album) {
+            const CapsAlbumFileId& f = e.file_id;
+            if (f.application_id != id.file_id.application_id || memcmp(&f.datetime, &id.file_id.datetime, sizeof(f.datetime)) || !memcmp(&f, &src, sizeof(f))) continue;
+            t.theirs = shotOf(f);
+            found = t.theirs.video;
+        }
+    }
+    if (found) t.len = platVideoSeconds(t.theirs);
+    if (found && t.len <= 0) t.len = (to - from) * .5;
+    char took[48];
+    snprintf(took, sizeof(took), " in %.1fs (", since(t0));
+    t.log = "console " + std::string(found ? "ok" : R_FAILED(rc) ? code(rc) : ok ? g_until == ~0ULL ? "ok but its not in the album" : "ok but the app closed" : "stopped") + took + steps + ")";
+    return found;
+}
+
+void platCutStart(const AlbumShot& s, int from, int to) {
+    platCutStop();
+    CutFile c;
+    if (!cutRead(CUTS, s.path, c)) { c.t = s.t; c.app = shotId(s).application_id; }
+    auto t = std::make_shared<Task>();
+    t->mine = cutShot(CUTS, cutFree(CUTS, c));
+    t->src = s.path;
+    t->since = armGetSystemTick();
+    t->ours = isApp() || !g_caps || !s.video || !s.path.empty() || hosversionBefore(4, 0, 0);
+    g_task = t;
+    cutStart([t, s, from, to]() -> std::unique_ptr<ClipFile> {
+        if (!t->ours) {
+            const bool ok = consoleCut(s, from, to, *t);
+            t->since = armGetSystemTick();
+            (ok ? t->album : t->ours) = true;
+            if (t->gone) tell(*t, "stopped");
+            if (ok || t->gone) return nullptr;
+        }
+        mkdir("sdmc:/switch", 0777);
+        mkdir("sdmc:/switch/activity-log", 0777);
+        mkdir(CUTDIR.c_str(), 0777);
+        return opener(s)();
+    }, from * .5, to * .5, t->mine.path);
+}
+CutNow platCutNow() {
+    CutNow n = cutNow();
+    if (!g_task) return n;
+    Task& t = *g_task;
+    if (n.state == CUT_BUSY && !t.ours) n.part = -1;
+    cutSeen(n.state);
+    if (n.state == CUT_DONE) n.shot = t.mine;
+    if (n.state == CUT_FAILED && t.album) { n.state = CUT_DONE; n.part = 1; n.len = t.len; n.album = true; n.shot = t.theirs; }
+    stayAwake(AWAKE_CUT, n.state == CUT_BUSY);
+    return n;
+}
+void platCutStop() {
+    if (!g_task) return;
+    g_task->gone = true;
+    cutSeen(cutStop(false) ? CUT_DONE : CUT_IDLE);
+    g_task.reset();
+    stayAwake(AWAKE_CUT, false);
+}
+bool platCutDelete(const AlbumShot& s) {
+    CutFile c;
+    const int st = cutNow().state;
+    if (!cutRead(CUTS, s.path, c) || (st == CUT_BUSY && g_task && g_task->src == s.path)) return false;
+    cutSeen(st);
+    if (g_clip && g_clipPath == s.path) { platClipClose(); clipClose(true); }
+    if (g_filmPath == s.path) filmClose(true);
+    bool gone = false;
+    for (int i = 0; i < 50 && !gone; i++) {
+        if (i) svcSleepThread(20000000ULL);
+        gone = !remove(s.path.c_str()) || !exists(s.path);
+    }
+    if (gone) { std::lock_guard<std::mutex> lk(g_albumM); g_cuts.erase(s.path); }
+    return gone;
+}
+
+SDL_Surface* platAlbumThumb(const AlbumShot& s) {
+    if (!s.path.empty()) return filmStill(opener(s), 0, 320, 180);
+    SDL_Surface* o = s.video ? albumJpeg(s) : albumLoad(s, true);
+    return o ? o : s.video ? albumLoad(s, true) : albumJpeg(s);
+}
+SDL_Surface* platAlbumImage(const AlbumShot& s) {
+    if (!s.path.empty()) return filmStill(opener(s), 0, 1280, 720);
+    SDL_Surface* o = nullptr;
+    if (s.video) { Clip c(s); o = c.still(); }
+    if (!o) o = albumLoad(s, false);
+    return o ? o : platAlbumThumb(s);
+}
+
+std::vector<RawUser> platLoadUsers(const std::function<void(float)>& progress, const std::function<bool(u64v)>& known) {
     std::vector<RawUser> users;
     AccountUid uids[ACC_USER_LIST_SIZE];
     s32 total = 0;
     if (R_FAILED(accountListAllUsers(uids, ACC_USER_LIST_SIZE, &total))) return users;
     progress(0.05f);
+    readAlbum();
+    readCuts();
 
-    g_uids.assign(uids, uids + std::max<s32>(0, total));
-    std::vector<App> apps = loadApps(progress);
-    auto sessions = loadSessions(progress);
+    std::vector<App> apps = loadApps(progress, known);
+    LogDump dump;
+    Sessions ses = loadSessions(progress, dump);
+    std::vector<PlayTotal> totals;
 
+    // deleted games fall off the console's list but the log never forgets. home menu still knows the name? then it stays
+    std::set<u64> have;
+    for (auto& a : apps) have.insert(a.id);
+    // games made of a few programs log whichever one is running, only the last 3 digits change. still the same game bro
+    for (auto* l : {&ses.strict, &ses.thru})
+        for (auto& p : *l) if (!have.count(p.s.app) && have.count(p.s.app & ~0xFFFULL)) p.s.app &= ~0xFFFULL;
+    if (NsApplicationControlData* ctrl = (NsApplicationControlData*)malloc(sizeof(NsApplicationControlData))) {
+        for (auto& p : ses.thru) {
+            App a;
+            a.id = p.s.app;
+            if (!have.insert(a.id).second) continue;
+            if (known(a.id)) a.named = true;
+            else if (!appInfo(a, ctrl, true)) { if (a.icon) SDL_FreeSurface(a.icon); continue; }
+            apps.push_back(a);
+        }
+        free(ctrl);
+    }
+
+    std::set<std::array<u64v, 3>> played;
+    for (auto& p : ses.thru) played.insert({{p.uid[0], p.uid[1], p.s.app}});
+    int again = 20;
+    u64 now = 0, netNow = 0;
+    timeGetCurrentTime(TimeType_Default, &now);
+    timeGetCurrentTime(TimeType_NetworkSystemClock, &netNow);
+    // clock was on 2060 for a bit? nintendo's own clock wrote the real date down too, so that one wins
+    // a date in the PAST is harder to tell tho, so there it only wins if both clocks agree today
+    auto when = [now, netNow](u64 user, u64 net) {
+        const u64 bday = (u64)SWITCH_BDAY;
+        bool synced = netNow >= bday && std::llabs((i64)now - (i64)netNow) <= 3600;
+        bool off = user > now + 86400 || user < bday || (synced && std::llabs((i64)user - (i64)net) > 6 * 3600);
+        return (i64)(now && net >= bday && off ? net : user);
+    };
     for (s32 i = 0; i < total; i++) {
         RawUser u;
         u.name = "User " + std::to_string(i + 1);
+        u.uid[0] = uids[i].uid[0];
+        u.uid[1] = uids[i].uid[1];
         AccountProfile prof;
         if (R_SUCCEEDED(accountGetProfile(&prof, uids[i]))) {
             AccountProfileBase base;
@@ -668,26 +1082,34 @@ std::vector<RawUser> platLoadUsers(const std::function<void(float)>& progress) {
         }
         for (auto& a : apps) {
             PdmPlayStatistics ps;
-            memset(&ps, 0, sizeof(ps));
-            if (R_FAILED(pdmqryQueryPlayStatisticsByApplicationIdAndUserAccountId(a.id, uids[i], false, &ps))) continue;
-            if (ps.playtime == 0 && ps.total_launches == 0) continue;
+            auto ask = [&] {
+                memset(&ps, 0, sizeof(ps));
+                return R_SUCCEEDED(pdmqryQueryPlayStatisticsByApplicationIdAndUserAccountId(a.id, uids[i], false, &ps));
+            };
+            bool ok = ask();
+            // no answer but the log swears they played it? ask again, sayang naman if a whole game goes missing
+            for (; !ok && again > 0 && played.count({{u.uid[0], u.uid[1], a.id}}); again--) { svcSleepThread(50000000ULL); ok = ask(); }
+            if (!ok || (ps.playtime == 0 && ps.total_launches == 0)) continue;
             RawGame g;
             g.id = a.id;
             g.name = a.name;
             g.playNs = ps.playtime;
             g.launches = ps.total_launches;
-            g.first = (i64)ps.first_timestamp_user;
-            g.last = (i64)ps.last_timestamp_user;
+            g.first = when(ps.first_timestamp_user, ps.first_timestamp_network);
+            g.last = when(ps.last_timestamp_user, ps.last_timestamp_network);
+            g.named = a.named;
             g.icon = a.icon;
             u.games.push_back(g);
+            totals.push_back(PlayTotal{{u.uid[0], u.uid[1]}, a.id, (i64)(ps.playtime / 1000000000ULL)});
         }
-        for (auto& s : sessions)
-            if (sameUid(s.first, uids[i])) {
-                for (auto& g : u.games) if (g.id == s.second.app) { u.sessions.push_back(s.second); break; }
-            }
         users.push_back(u);
     }
-    // icons nobody played don't need to sit in ram doing nothing
+    bool popups = popupsCount(ses.strict, ses.thru, totals);
+    dump.totals(totals, popups);
+    for (auto& u : users)
+        for (auto& p : popups ? ses.thru : ses.strict)
+            if (p.uid[0] == u.uid[0] && p.uid[1] == u.uid[1])
+                for (auto& g : u.games) if (g.id == p.s.app) { u.sessions.push_back(p.s); break; }
     for (auto& a : apps) {
         bool used = false;
         for (auto& u : users) for (auto& g : u.games) if (g.icon == a.icon) used = true;

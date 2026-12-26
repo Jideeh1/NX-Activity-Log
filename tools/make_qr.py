@@ -1,5 +1,5 @@
-# makes the qr codes on the about page. no qr lib on this pc so i just wrote one, its the textbook algorithm
-# (byte mode, ecc H so the icon in the middle doesnt break it). checked against the iso spec's example, its legit
+# makes the qr codes on the about page. no qr lib on this pc so i just wrote one, textbook algorithm lang naman.
+# byte mode, ecc H so the icon in the middle doesnt break it. checked against the iso spec's example, its legit
 import sys
 from PIL import Image, ImageDraw
 
@@ -68,7 +68,6 @@ def encode(text, lvl):
     pad=0xEC
     while len(bits)<cap*8: app(pad,8); pad^=0xEC^0x11
     dcw=[int(''.join(map(str,bits[i:i+8])),2) for i in range(0,len(bits),8)]
-    # blocks
     raw=raw_modules(v)//8
     nshort=nb-raw%nb
     shortlen=raw//nb
@@ -167,7 +166,6 @@ def encode(text, lvl):
         G=[r[:] for r in base]
         Mbak=M
         apply(mask,G)
-        # format bits
         for y in range(size):
             for x in range(size): M[y][x]=G[y][x]
         draw_format(mask)
@@ -211,7 +209,6 @@ def render(url, out, logo_src, px=340, lvl='H'):
 
 def selftest(url, lvl='H'):
     G,v,mask=encode(url,lvl); n=len(G)
-    # format bits back out + bch check
     b=0
     for i in range(6): b|=G[i][8]<<i
     b|=G[7][8]<<6; b|=G[8][8]<<7; b|=G[8][7]<<8
@@ -220,13 +217,12 @@ def selftest(url, lvl='H'):
     for _ in range(10): rem=(rem<<1)^((rem>>9)*0x537)
     assert (d<<10|rem)==raw, 'format bch'
     assert d>>3==FMT[lvl] and d&7==mask
-    # rebuild function mask by re-encoding pattern of F via a fresh encode internals is heavy; instead check RS on re-encoded codewords
+    # only the format bits get checked. reading the data back out = writing a whole scanner, n ur phone is right there
     data=url.encode()
     return v,mask,'format ok'
 
 if __name__=='__main__':
-    # run from the repo root: python tools/make_qr.py. it reuses the lil icon in the middle of each current qr,
-    # so u can rerun it whenever a link changes. scan em w/ ur phone after tho, dont just trust me
+    # run it from the repo root. it steals the lil icon out of the current qr, so wag mo burahin yung luma before u rerun this
     import os
     links=["https://github.com/Jideeh1/NX-Activity-Log","https://ko-fi.com/jideeh",
            "https://github.com/iisu-network/iiSU","https://github.com/tallbl0nde/NX-Activity-Log"]

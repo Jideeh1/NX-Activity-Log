@@ -1,7 +1,4 @@
-#---------------------------------------------------------------------------------
-# activity log nro makefile, basically the libnx template w/ sdl2 bolted on.
-# heads up: make HATES spaces in the folder path, build from somewhere w/o them or it just dies
-#---------------------------------------------------------------------------------
+# basically the libnx template w/ sdl2 bolted on. make HATES spaces in the folder path, so build from somewhere w/o them or it just dies. gawa na lang ng C:\nx
 .SUFFIXES:
 
 ifeq ($(strip $(DEVKITPRO)),)
@@ -20,7 +17,7 @@ INCLUDES    := include
 
 APP_TITLE   := Activity Log
 APP_AUTHOR  := Jideeh
-APP_VERSION := 2.0.0
+APP_VERSION := 2.1.0
 
 ARCH     := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 CFLAGS   := -g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES)
@@ -29,7 +26,7 @@ CXXFLAGS := $(CFLAGS) -std=gnu++17
 ASFLAGS  := -g $(ARCH)
 LDFLAGS   = -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-LIBS    := $(shell $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config --libs libcurl SDL2_mixer SDL2_ttf SDL2_image sdl2) -lz -lnx
+LIBS    := $(shell $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config --libs libavformat libavcodec libswresample libavutil libcurl SDL2_mixer SDL2_ttf SDL2_image sdl2) -lz -lnx
 LIBDIRS := $(PORTLIBS) $(LIBNX)
 
 ifneq ($(BUILD),$(notdir $(CURDIR)))
@@ -94,7 +91,15 @@ $(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp
 
 $(OUTPUT).elf: $(OFILES)
 
-$(OFILES_SRC): $(HFILES_BIN)
+# the version number lives in this file, so touching it rebuilds. forgot that once n shipped a 2.0.0 that thought it was 1.2.0
+$(OFILES_SRC): $(HFILES_BIN) $(TOPDIR)/Makefile
+
+# new song or icon = pack the nro again. song names have spaces so make cant track em the normal way
+ifneq (,$(shell find $(TOPDIR)/$(ROMFS) $(APP_ICON) -newer $(OUTPUT).nro 2>/dev/null | head -1))
+$(OUTPUT).nro: repack
+endif
+.PHONY: repack
+repack:
 
 %.bin.o %_bin.h: %.bin
 	@echo $(notdir $<)

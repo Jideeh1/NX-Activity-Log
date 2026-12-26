@@ -1,6 +1,6 @@
 #pragma once
 #ifndef APP_VERSION_STR
-#define APP_VERSION_STR "dev"   // make passes the real one in from the Makefile
+#define APP_VERSION_STR "dev"
 #endif
 #include "gfx.h"
 #include "platform.h"
@@ -24,7 +24,7 @@ struct Game {
     SDL_Texture* icon = nullptr;
     Col col{140, 120, 255, 255};
 };
-struct Span { int game; int a, b; };   // minutes since local midnight
+struct Span { int game; int a, b, m; };   // minutes since local midnight. yes MINUTES, first n last up there r seconds. ewan ko ba. m = how many of em u really played
 struct Day {
     i64 t = 0;
     int tot = 0;
@@ -33,10 +33,12 @@ struct Day {
 };
 struct User {
     std::string name;
+    u64v uid[2] = {0, 0};
     SDL_Texture* avatar = nullptr;
     Col col{139, 92, 246, 255};
-    std::vector<Game> games;           // most played first. rankOf() literally relies on this so dont touch
-    std::vector<Day> days;             // oldest -> today, one per day, no gaps
+    // games = most played first, days = oldest to today w/ NO gaps. rankOf() n dayIndex() just do math on that, touch it n theyre cooked
+    std::vector<Game> games;
+    std::vector<Day> days;
     int totMins = 0;
     long launches = 0;
 };
@@ -45,7 +47,7 @@ extern std::vector<User> gUsers;
 extern int gUi;
 inline User& U() { return gUsers[gUi]; }
 extern i64 gToday;
-extern i64 gNowL;
+i64 nowL();
 
 std::string dur(int mins);
 std::string num(long n);
@@ -53,17 +55,22 @@ std::string dShort(i64 l);
 std::string dLong(i64 l);
 std::string monthYear(i64 l);
 std::string ago(i64 l);
+std::string firstChar(const std::string& s);
 std::string hm(int minutes);
 struct tm tmL(i64 l);
 i64 dayStart(i64 l);
 int dayIndex(i64 l);
+i64 dateL(int y, int m, int d);        // midnight of that date, math by howard hinnant. month 0 = december before, 13 = january after
 
 struct Anim {
     float v = 0, t = 0;
     void set(float x) { v = t = x; }
-    void step(float dt, float k = 12) { v += (t - v) * (1 - std::exp(-k * dt)); }   // framerate-proof ease, no matter the dt
+    void step(float dt, float k = 12) { v += (t - v) * (1 - std::exp(-k * dt)); }
 };
 float easeOut(float t);
+float easeSoft(float t);
+float easeBox(float u);
+float ramp(float v, float to, float by);
 float clampf(float v, float a, float b);
 
 void icon(const std::string& k, float x, float y, float size, float alpha = 1, float angle = 0);
@@ -74,7 +81,9 @@ void card(float x, float y, float w, float h, float r = 16, float alpha = .86f);
 void toast(const std::string& msg);
 void setTitle(const std::string& t, const std::string& sub = "");
 void setAcc(Col c);
-void addHit(float x, float y, float w, float h, std::function<void()> fn);
+void addHit(float x, float y, float w, float h, std::function<void()> fn, int grab = 0);
+extern float gTapX, gTapY;
+std::string padName(int b);            // whats printed on that button, on the pad u touched last. "" = that pad doesnt have one
 void medalsFor(int gi, float rightX, float topY, float size, bool sel);
 
 extern const std::map<std::string, std::string> EMO;
@@ -83,24 +92,34 @@ extern float gT;
 int rankOf(int gi);
 int weekRankOf(int gi);
 struct PerStat { int g; int mins; int cnt; i64 last; i64 first; };
-std::vector<PerStat> perStats(int p);  // p: 0 today, 1 week, 2 month, 3 year, 4 all time
-i64 perStart(int p);
+// p: 0 day, 1 week, 2 month, 3 year, 4 all time. back = how many of em ago, 0 is the one we're in
+std::vector<PerStat> perStats(int p, int back = 0);
+i64 perStart(int p, int back = 0);
+int perBack(int p, i64 day);
+int perOldest(int p);
 
+struct Whole { i64 a = 0, b = 0; int m = 0; };
+Whole wholeSpan(const User& u, int gi, int i, const Span& s);
+struct Moment { bool known = false; i64 a = 0, b = 0; int played = 0, sofar = 0; };
+Moment momentOf(const User& u, int gi, i64 t);
+
+// of = overview, rk = ranking, rs rb = records, cs cd rz = calendar, ab = about, same order as view 0 to 4. df dl di = game sheet, hs ho hi = history, av ai = album. vowels cost extra
 struct UiState {
-    int view = 0;                 // 0 overview 1 ranking 2 records 3 calendar 4 about
+    int view = 0;
     bool grid = false;
     int of = -1;
     int per = 1, sort = 0, rk = 0;
+    int back = 0;
     int rs = 0, rb = -1;
     int cs = 0, cd = -1;
     int ab = 0;
     bool det = false;
-    bool hist = false;            // play history overlay on the game sheet
-    int hs = 0, ho = 0, hi = 0;   // history scale (days/weeks/months/years), sort, picked bar
-    int df = 0;                   // sheet focus: 0 play, 1 album, 2 the 14 day card
-    bool alb = false, av = false; // album overlay + its full screen viewer
-    int ai = 0;
-    int rz = 0;                   // year ring zoom: 0 year 1 month 2 week 3 day
+    bool hist = false;
+    int hs = 0, ho = 0, hi = 0;
+    int df = 0;
+    bool alb = false, av = false;
+    int ai = 0, pv = 0;
+    int rz = 0;
     std::vector<int> dl;
     int di = 0;
     bool pick = false;
@@ -111,28 +130,44 @@ struct UiState {
 };
 extern UiState S;
 extern Col gAcc;
-extern int gDataGen;                   // bumps when the user changes so cached tables know they're stale
+extern int gDataGen;                   // goes up on every refresh so cached tables know theyre stale. switching users doesnt bump it, so check gUi din
 extern SDL_Texture* gBlurTex;
 
 void ovDraw(float dt);   void ovPress(int b);   void ovReset();
 void rkDraw(float dt);   void rkPress(int b);
+void ovKeep(bool save);
+u64v rkPicked();         void rkPick(u64v id);
 void recDraw(float dt);  void recPress(int b);
 void calDraw(float dt);  void calPress(int b);
 void abDraw(float dt);   void abPress(int b);
 void detDraw(float dt);  void detPress(int b);  void openDet(int gi, const std::vector<int>& list);
 void closeDet();
+void dropDet();
+float detShown();  float pickShown();  float histShown();  float albShown();  float updShown();
+void histDrop();
 int detGame();
-void detRebind(int gi);
+void detRebind(int gi, const std::vector<u64v>& ids);
 void histDraw(float dt); void histPress(int b); void openHist(int scale);
 void albDraw(float dt);  void albPress(int b);  void openAlb();
 void albForget();
+void albStop();
 int albCount(u64v id);
+enum { PV_PLAYER = 0, PV_FULL, PV_DETAILS, PV_CUT };
+enum { G_SWIPE = 1, G_RING, G_FILM, G_A, G_B };
+void playOpen();         void playDraw(float dt);   void playPress(int b);
+float playShown();
+std::vector<long> playSig();
+bool playDown(int grab, float x, float y);          // true = that finger is ours now, n playMove n playUp get the rest of it
+void playMove(float x, float y);
+bool playUp(bool mine, bool lost = false);          // true = dont count it as a tap
+void playStick(float x, float dt);
 void photoGlyph(float x, float y, float w, float h, Col c);
 void calShiftMonth(int dm);
 void ovScrollBy(float dy);
 void ovPage(int d);
 bool ovHasItems();
 void rkScrollBy(float dy);
+bool rkStep(int d);
 void refreshData();
 extern float gRefreshT;
 std::string plural(int n, const std::string& w);
@@ -156,11 +191,15 @@ void updDraw(float dt);
 std::vector<long> updSig();
 void musicInit();
 void savePrefs();
+void prefsFlush();
 void musicTick(float dt);
+void musicHush(bool on);
 void musicMini(float x, float y);
 void musicBarDraw(float dt);
 void musicListDraw(float dt);
-bool musicPress(int b);          // true = the player ate the button
+bool musicPress(int b);
 bool musicBarOpen();
 bool musicListOpen();
+void musicScrollBy(float dy);
+bool musicBarVisible();
 std::vector<long> musicSig();

@@ -1,13 +1,17 @@
-// play history (Y on a game's sheet) + the album page. both are big cards over the blurred sheet
-#include "app.h"
+#include "album.h"
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstring>
+#include <deque>
 #include <map>
+#include <mutex>
+#include <thread>
 
 static float midY(float y, float h, int pt, int kind = 1) { return y + h / 2 - lineH(pt, kind) * .5f; }
-static void dashH(float x0, float x1, float y, Col c) { for (float x = x0; x < x1; x += 9) rrect(x, y - 1, std::min(5.f, x1 - x), 2, 1, c); }
+static void dashH(float x0, float x1, float y, Col c) { dashRow(x0, x1, y, 9, 5, c); }
 static void emptyBox(const std::string& emo, const std::string& msg, float cx, float cy) {
     text(emo, 26, 1, cx, cy - 34, hexc(MUTE), 1);
     text(msg, 16, 1, cx, cy + 6, hexc(MUTE), 1);
@@ -38,17 +42,7 @@ static void backdrop() {
 }
 std::string plural(int n, const std::string& w) { return std::to_string(n) + " " + w + (n == 1 ? "" : "s"); }
 static const char* MON3[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-static const char* WD3[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 
-// days since 1970 for a y/m/d, no timezone nonsense. howard hinnant's trick, works for any year
-static i64 civil(int y, int m, int d) {
-    y -= m <= 2;
-    i64 era = (y >= 0 ? y : y - 399) / 400;
-    unsigned yoe = (unsigned)(y - era * 400), doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return (era * 146097 + (i64)doe - 719468) * 86400;
-}
-
-// =================================================================== play history
 struct HBucket { i64 t; int mins = 0, days = 0, sess = 0, a = 1440, z = 0; };
 static std::vector<HBucket> histAll, histRank;
 static std::string histKey;
@@ -63,16 +57,18 @@ static i64 bucketOf(i64 t, int s) {
     struct tm m = tmL(t);
     if (s == 0) return t;
     if (s == 1) return t - (i64)((m.tm_wday + 6) % 7) * 86400;
-    if (s == 2) return civil(m.tm_year + 1900, m.tm_mon + 1, 1);
-    return civil(m.tm_year + 1900, 1, 1);
+    return dateL(m.tm_year + 1900, s == 2 ? m.tm_mon + 1 : 1, 1);
 }
 static i64 bucketNext(i64 t, int s) {
     if (s < 2) return t + (s ? 7 : 1) * 86400;
     struct tm m = tmL(t);
-    if (s == 2) return m.tm_mon == 11 ? civil(m.tm_year + 1901, 1, 1) : civil(m.tm_year + 1900, m.tm_mon + 2, 1);
-    return civil(m.tm_year + 1901, 1, 1);
+    return s == 2 ? dateL(m.tm_year + 1900, m.tm_mon + 2, 1) : dateL(m.tm_year + 1901, 1, 1);
 }
 static std::vector<HBucket>& histList() { return S.ho ? histRank : histAll; }
+static Anim albA, albScroll;
+void histDrop() { histA.set(0); albA.set(0); playDrop(); }
+float histShown() { return histA.v; }
+float albShown() { return albA.v; }
 
 void openHist(int scale) {
     S.hist = true;
@@ -89,31 +85,39 @@ static void histPick(int i) {
     S.hi = std::max(0, std::min(i, (int)L.size() - 1));
     histSelT = L[S.hi].t;
 }
+// keep the exact day while the picked bar still has it. rounding down every zoom made years > days > years land on last year, grabe
+static void histHold() {
+    auto& L = histList();
+    if (!L.empty() && (histSelT < 0 || bucketOf(histSelT, S.hs) != L[S.hi].t)) histSelT = L[S.hi].t;
+}
 
 static void histBuild() {
     int gi = detGame();
     char kb[96];
     snprintf(kb, sizeof(kb), "%d|%d|%d|%d|%d", gDataGen, gUi, gi, S.hs, S.ho);
     if (histKey == kb) return;
-    // new game or new range = bars grow back in. just resorting doesnt
     int oldGi = -1, oldHs = -1;
     if (!histKey.empty()) { int a, b, c, d, e; if (sscanf(histKey.c_str(), "%d|%d|%d|%d|%d", &a, &b, &c, &d, &e) == 5) { oldGi = c; oldHs = d; } }
     if (oldGi != gi || oldHs != S.hs) histGrow.set(0);
     histKey = kb;
     std::map<i64, HBucket> m;
-    i64 first = -1;
+    i64 first = -1, late = -1;
     for (auto& d : U().days) {
+        i64 k = bucketOf(d.t, S.hs), was = late;
+        late = -1;
         auto f = d.per.find(gi);
         if (f == d.per.end() || !f->second) continue;
-        i64 k = bucketOf(d.t, S.hs);
         if (first < 0) first = k;
         HBucket& b = m.emplace(k, HBucket{k}).first->second;
         b.mins += f->second;
         b.days++;
         for (auto& sp : d.spans)
-            if (sp.game == gi) { b.sess++; b.a = std::min(b.a, sp.a); b.z = std::max(b.z, sp.b); }
+            if (sp.game == gi) {
+                if (sp.a || was != k) b.sess++;   // 11pm to 1am is one session not two. unless midnight starts a new bar, then both bars get it
+                if (sp.b >= 1440) late = k;
+                b.a = std::min(b.a, sp.a); b.z = std::max(b.z, sp.b);
+            }
     }
-    // empty ones stay in so breaks show up as gaps instead of getting squished out
     histAll.clear();
     if (first >= 0)
         for (i64 t = first, end = bucketOf(gToday, S.hs); t <= end; t = bucketNext(t, S.hs)) {
@@ -126,7 +130,6 @@ static void histBuild() {
         if (a.mins != b.mins) return S.ho == 2 ? a.mins < b.mins : a.mins > b.mins;
         return a.t > b.t;
     });
-    // whatever time u were looking at stays picked, even when u zoom out to months n back
     auto& L = histList();
     i64 want = histSelT < 0 ? -1 : bucketOf(histSelT, S.hs);
     int i = -1;
@@ -153,7 +156,6 @@ static std::string histSub(const HBucket& b) {
     return plural(b.days, "day") + " played · " + plural(b.sess, "session");
 }
 
-// A on a bar = go look at that exact time in the calendar, zoomed to match
 static void histToCal() {
     auto& L = histList();
     if (L.empty()) return;
@@ -171,17 +173,15 @@ static void histToCal() {
 
 void histPress(int b) {
     histBuild();
-    auto& L = histList();
-    int n = (int)L.size(), V = HVIS[S.hs];
-    i64 cur = n ? L[S.hi].t : -1;
+    int V = HVIS[S.hs];
     if (b == B_B) S.hist = false;
     else if (b == B_LEFT) histPick(S.hi - 1);
     else if (b == B_RIGHT) histPick(S.hi + 1);
     else if (b == B_L || b == B_R) histPick(S.hi + (b == B_R ? V : -V));
-    else if (b == B_UP && S.hs > 0) { histSelT = cur; S.hs--; }
-    else if (b == B_DOWN && S.hs < 3) { histSelT = cur; S.hs++; }
+    else if (b == B_UP && S.hs > 0) { histHold(); S.hs--; }
+    else if (b == B_DOWN && S.hs < 3) { histHold(); S.hs++; }
     else if (b == B_Y) {
-        histSelT = cur;
+        histHold();
         S.ho = (S.ho + 1) % 3;
         std::string s = HSORT[S.ho];
         for (auto& c : s) c = (char)tolower(c);
@@ -221,14 +221,9 @@ void histDraw(float dt) {
     text(g.name, 14, 1, X + 100, Y + 58, hexc(MUTE), 0, 360);
     float sw = 8;
     for (auto s : HSCALE) sw += textW(s, 14, 1) + 30;
-    seg(X + W - 30 - sw / 2, Y + 30, {HSCALE[0], HSCALE[1], HSCALE[2], HSCALE[3]}, S.hs, [](int i) {
-        auto& L2 = histList();
-        if (!L2.empty()) histSelT = L2[S.hi].t;
-        S.hs = i;
-    });
+    seg(X + W - 30 - sw / 2, Y + 30, {HSCALE[0], HSCALE[1], HSCALE[2], HSCALE[3]}, S.hs, [](int i) { histHold(); S.hs = i; });
     btGlyph("▲▼", X + W - 30 - sw - 30, Y + 41.5f, hexc(MUTE));
 
-    // stats: one strip, split up w the same lil dividers the clock pill uses
     int tot = 0, cnt = 0;
     const HBucket* best = nullptr;
     for (auto& b : histAll) if (b.mins) { tot += b.mins; cnt++; if (!best || b.mins > best->mins) best = &b; }
@@ -251,8 +246,7 @@ void histDraw(float dt) {
     text(HSORT[S.ho], 15, 1, cx + 48, SY + 28, hexc(S.ho ? 0x7c3aed : INK));
     if (live) addHit(cx, SY, cw[4], 58, [] { histPress(B_Y); });
 
-    // the bar graph
-    const float GX = X + 28, GY = SY + 74, GW = W - 56, GH = 286, px0 = GX + 64, px1 = GX + GW - 20, top = GY + 46, bot = GY + GH - 54;
+    const float GX = X + 28, GY = SY + 74, GW = W - 56, GH = 286, px0 = GX + 64, px1 = GX + GW - 34, top = GY + 46, bot = GY + GH - 54;
     rrect(GX, GY, GW, GH, 16, hexc(0xf7f8fb));
     if (!n) emptyBox(EMO.at("sleep"), "No sessions recorded for this game", 640, GY + GH / 2);
     int mx = 1;
@@ -266,11 +260,12 @@ void histDraw(float dt) {
         float y = bot - (bot - top) * i / 4;
         if (i) dashH(px0, px1, y, hexc(0xe2e6ec));
         else rrect(px0, y - 1, px1 - px0, 2, 1, hexc(0xd5dbe3));
-        text(i ? dur(step * i) : "0", 11, 1, px0 - 12, y - lineH(11, 1) * .5f, hexc(MUTE), 2);
+        int v = step * i;
+        text(!v ? "0" : v % 60 ? dur(v) : num(v / 60) + "h", 11, 1, px0 - 12, y - lineH(11, 1) * .5f, hexc(MUTE), 2);
     }
     if (avg > 0 && !S.ho) {
         float ay = bot - (bot - top) * avg / ymax * grow;
-        for (float x = px0; x < px1; x += 12) rrect(x, ay - 1, 6, 2, 1, withA(g.col, .55f));
+        dashRow(px0, px1, ay, 12, 6, withA(g.col, .55f));
         text("avg", 11, 1, px1 + 4, ay - lineH(11, 1) * .5f, mixc(g.col, hexc(INK), .3f));
     }
     if (n) {
@@ -284,6 +279,8 @@ void histDraw(float dt) {
         int lstep = std::max(1, (int)std::ceil(46 / slot));
         clip(px0 - 4, top - 60, px1 - px0 + 8, bot - top + 60 + 48);
         int lastMon = -1;
+        struct Mark { float x; int y, m; };
+        std::vector<Mark> marks;
         float selX = -1, selTop = 0;
         for (int i = std::max(0, (int)std::floor(pan) - 1); i < std::min(n, (int)std::ceil(pan + V) + 1); i++) {
             const HBucket& b = L[i];
@@ -295,30 +292,34 @@ void histDraw(float dt) {
                 Col lo = on ? g.col : mixc(g.col, WHITE, .38f);
                 if (on) shadow(x - bw / 2, bot - hh, bw, hh, r, 10, 3, .18f);
                 rgrad(x - bw / 2, bot - hh, bw, hh, r, on ? mixc(g.col, WHITE, .15f) : mixc(g.col, WHITE, .5f), lo, 0);
-                rrect(x - bw / 2, bot - std::min(hh, r), bw, std::min(hh, r), 0, lo);   // flat bottom, round top
+                rrect(x - bw / 2, bot - std::min(hh, r), bw, std::min(hh, r), 0, lo);
                 if (on) { selX = x; selTop = bot - hh; }
             } else {
                 rrect(x - std::min(5.f, bw / 2), bot - 3, std::min(10.f, bw), 3, 1.5f, hexc(on ? 0xa6aebb : 0xdde2e8));
                 if (on) { selX = x; selTop = bot - 3; }
             }
             if (S.ho && i < 3 && b.mins) medal("total", i + 1, x - 12, bot - h - 30, 24);
-            // x labels, spaced out so they never pile up
             struct tm tm = tmL(b.t);
             if (S.ho) {
-                if (i % lstep == 0 || on) text("#" + std::to_string(i + 1), 11, 1, x, bot + 8, hexc(on ? INK : MUTE), 1);
+                // #100 beside #101 dont fit, kaya salitan. the picked one gets the space
+                std::string lab = "#" + std::to_string(i + 1);
+                if (on || textW(lab, 11, 1) + 5 < slot || (i % 2 == 0 && std::abs(i - S.hi) != 1)) text(lab, 11, 1, x, bot + 8, hexc(on ? INK : MUTE), 1);
             } else {
                 std::string lab = S.hs < 2 ? std::to_string(tm.tm_mday) : S.hs == 2 ? MON3[tm.tm_mon] : std::to_string(tm.tm_year + 1900);
                 if (i % lstep == 0 || on) text(lab, 11, 1, x, bot + 8, hexc(on ? INK : MUTE), 1);
                 int grp = S.hs < 2 ? (tm.tm_year + 1900) * 12 + tm.tm_mon : S.hs == 2 ? tm.tm_year + 1900 : -1;
-                if (grp >= 0 && grp != lastMon) {
-                    if (lastMon >= 0 || i <= pan + .5f) {
-                        std::string gl = S.hs < 2 ? std::string(MON3[tm.tm_mon]) + (tm.tm_mon == 0 || lastMon < 0 ? " " + std::to_string(tm.tm_year + 1900) : "") : std::to_string(tm.tm_year + 1900);
-                        text(gl, 11, 1, x - slot / 2 + 2, bot + 26, hexc(0x9aa2ae));
-                    }
-                    lastMon = grp;
-                }
+                if (grp >= 0 && grp != lastMon) marks.push_back({std::max(px0, x - slot / 2 + 2), tm.tm_year + 1900, tm.tm_mon});
+                lastMon = grp;
             }
             if (live) addHit(x - slot / 2, top - 40, slot, bot - top + 76, [i] { if (S.hi == i) histToCal(); else histPick(i); });
+        }
+        bool yearSaid = false;
+        for (size_t i = 0; i < marks.size(); i++) {
+            const Mark& m = marks[i];
+            std::string s = S.hs == 2 ? std::to_string(m.y) : MON3[m.m] + (m.m && yearSaid ? "" : " " + std::to_string(m.y));
+            if (m.x + textW(s, 11, 1) + 8 > (i + 1 < marks.size() ? marks[i + 1].x : px1 + 12)) continue;
+            text(s, 11, 1, m.x, bot + 26, hexc(0x9aa2ae));
+            yearSaid = true;
         }
         noclip();
         if (selX >= 0) {
@@ -333,7 +334,6 @@ void histDraw(float dt) {
             text(l1, 12, 1, bx + 14, by + 8, withA(WHITE, .7f), 0, tw - 20);
             text(l2, 16, 1, bx + 14, by + 25, WHITE);
         }
-        // lil scrollbar so u know where u are in the whole history
         if (n > V) {
             float tw2 = px1 - px0, kw = std::max(30.f, tw2 * V / n), kx = px0 + (tw2 - kw) * pan / std::max(1, n - V);
             rrect(px0, GY + GH - 12, tw2, 4, 2, hexc(0xe6e9ee));
@@ -341,7 +341,6 @@ void histDraw(float dt) {
         }
     }
 
-    // detail strip for the picked bar
     float DY = GY + GH + 14, DH = Y + H - 58 - DY;
     if (n) {
         const HBucket& b = L[S.hi];
@@ -357,7 +356,6 @@ void histDraw(float dt) {
             rrect(X + W - 46 - w2, DY + 52, w2, 22, 11, hexc(up ? 0xdcfce7 : 0xfee2e2));
             text(s, 12, 1, X + W - 46 - w2 / 2, DY + 63 - lineH(12, 1) * .5f, hexc(up ? 0x15803d : 0xb91c1c), 1);
         }
-        // days get a mini 24h strip of the sessions, weeks get mon-sun
         float mx0 = X + 470, mw = 330, my = DY + 26;
         if (S.hs == 0) {
             rrect(mx0, my, mw, 16, 8, hexc(0xe6e9ee));
@@ -380,7 +378,7 @@ void histDraw(float dt) {
                 rrect(x - 9, my + 28 - hh, 18, hh, 4, v ? g.col : hexc(0xdde2e8));
                 text(WK[i], 10, 1, x, my + 32, hexc(MUTE), 1);
             }
-        } else text(std::to_string((int)std::lround(100.0 * b.mins / std::max(1, tot))) + "% of all your time in this game", 13, 1, mx0, my + 6, hexc(MUTE));
+        } else text(std::to_string((int)std::lround(100.0 * b.mins / std::max({1, tot, g.mins}))) + "% of all your time in this game", 13, 1, mx0, my + 6, hexc(MUTE));
     }
 
     float fy = Y + H - 42;
@@ -398,71 +396,196 @@ void histDraw(float dt) {
     gAlpha = sa;
 }
 
-// =================================================================== album
-// list comes from the console's album (nand + sd), thumbs load one per frame so opening it never hitches
-struct Shots { std::vector<AlbumShot> list; std::vector<SDL_Texture*> thumb; std::vector<bool> tried; };
-static std::map<u64v, Shots> gShots;
-static SDL_Texture* gBig = nullptr;
-static int gBigI = -1;
-static u64v gBigId = 0;
-static Anim albA, albV;
+static std::map<u64v, std::vector<SnapP>> gShots;
+static u64v gAlbId = 0;
+static const float ALBW = 1060, THUMBW = (ALBW - 56 - 40) / 3;
 
-static Shots& shotsFor(u64v id) {
+static std::vector<SnapP>& shotsFor(u64v id) {
     auto it = gShots.find(id);
     if (it != gShots.end()) return it->second;
-    Shots& s = gShots[id];
-    s.list = platAlbumList(id);
-    s.thumb.assign(s.list.size(), nullptr);
-    s.tried.assign(s.list.size(), false);
-    return s;
+    std::vector<SnapP>& v = gShots[id];
+    for (auto& s : platAlbumList(id)) { v.push_back(std::make_shared<Snap>()); v.back()->shot = s; }
+    return v;
 }
-int albCount(u64v id) { return (int)shotsFor(id).list.size(); }
-
-void albForget() {
-    for (auto& kv : gShots) for (SDL_Texture* t : kv.second.thumb) if (t) SDL_DestroyTexture(t);
-    gShots.clear();
-    if (gBig) SDL_DestroyTexture(gBig);
-    gBig = nullptr;
-    gBigI = -1;
+int albCount(u64v id) { return (int)shotsFor(id).size(); }
+std::vector<SnapP>& albList() { return shotsFor(gAlbId); }
+static bool sameShot(const AlbumShot& a, const AlbumShot& b) { return !memcmp(a.id, b.id, sizeof(a.id)); }
+int albFind(const AlbumShot& s) {
+    std::vector<SnapP>& v = albList();
+    for (int i = 0; i < (int)v.size(); i++) if (sameShot(v[i]->shot, s)) return i;
+    return -1;
 }
 
-// sdl cant clip to a rounded rect, so the corners get cut out of the pixels themselves. once per pic, who cares
-static SDL_Texture* roundedTex(SDL_Surface* s, float r) {
-    if (!s) return nullptr;
-    SDL_Surface* c = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_RGBA32, 0);
-    SDL_FreeSurface(s);
-    if (!c) return nullptr;
-    int R = (int)std::ceil(r);
-    for (int y = 0; y < c->h; y++) {
-        int dy = y < R ? R - y : y >= c->h - R ? y - (c->h - 1 - R) : 0;
-        if (!dy) continue;
-        for (int x = 0; x < c->w; x++) {
-            int dx = x < R ? R - x : x >= c->w - R ? x - (c->w - 1 - R) : 0;
-            if (!dx) continue;
-            float d = std::sqrt((dx - .5f) * (dx - .5f) + (dy - .5f) * (dy - .5f)) - r;
-            Uint8* p = (Uint8*)c->pixels + y * c->pitch + x * 4;
-            p[3] = (Uint8)(p[3] * clampf(.5f - d, 0, 1));
-        }
+// album pics get their own thread cuz every jpeg off the sd card froze the whole app. it just decodes, textures r main thread only
+// every frame the page leaves a new wish list, most wanted first, n the thread grabs whatevers on top
+struct Job { int kind = -1, gen = 0; AlbumShot shot; SDL_Surface* pic = nullptr; float secs = 0; };
+static std::mutex albMx;
+static std::condition_variable albCv;
+static std::thread albTh;
+static std::deque<Job> albWant;
+static std::vector<Job> albDone, albWish;
+static Job albBusy;
+static std::vector<SnapP> albBig, albKeep;
+static int albGen = 0;
+static bool albQuit = false;
+
+static bool sameJob(const Job& a, const Job& b) { return a.kind == b.kind && a.gen == b.gen && sameShot(a.shot, b.shot); }
+static void doJob(Job& j) {
+    try {
+        if (j.kind == J_LEN) { j.secs = platVideoSeconds(j.shot); return; }
+        SDL_Surface* s = j.kind == J_BIG ? platAlbumImage(j.shot) : platAlbumThumb(j.shot);
+        if (s && s->format->format != SDL_PIXELFORMAT_RGBA32) { j.pic = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_RGBA32, 0); SDL_FreeSurface(s); }
+        else j.pic = s;
+    } catch (...) {}   // out of memory = no picture, not no app
+}
+static void albWorker() {
+    std::unique_lock<std::mutex> l(albMx);
+    for (;;) {
+        albCv.wait(l, [] { return albQuit || (!albWant.empty() && albDone.size() < 4); });
+        if (albQuit) return;
+        Job j = albBusy = albWant.front();
+        albWant.pop_front();
+        l.unlock();
+        doJob(j);
+        l.lock();
+        albBusy.kind = -1;
+        if (j.gen == albGen) albDone.push_back(j);
+        else if (j.pic) SDL_FreeSurface(j.pic);
     }
-    return texFromSurface(c, true);
+}
+// cant stop a pic thats mid load, so albGen goes up n whatever comes back w/ the old number = basura
+void albVoid() {
+    std::lock_guard<std::mutex> l(albMx);
+    albGen++;
+    albWant.clear();
+    for (auto& j : albDone) if (j.pic) SDL_FreeSurface(j.pic);
+    albDone.clear();
+}
+static void albDrop() {
+    albVoid();
+    for (auto& kv : gShots) for (auto& p : kv.second) { Snap::drop(p->tex); Snap::drop(p->big); p->tried = p->bigTried = false; }
+    albBig.clear();
+    albKeep.clear();
+}
+// a refresh can add or lose photos so the pick goes by id. same spot in the list could be a whole other pic by now
+void albForget() {
+    std::map<u64v, std::vector<SnapP>> was;
+    was.swap(gShots);
+    auto it = was.find(gAlbId);
+    if (it == was.end()) return;
+    std::map<std::string, SnapP> old;
+    for (auto& p : it->second) old[std::string((const char*)p->shot.id, sizeof(p->shot.id))] = p;
+    std::vector<SnapP>& v = gShots[gAlbId];
+    for (auto& s : platAlbumList(gAlbId)) {
+        SnapP& p = old[std::string((const char*)s.id, sizeof(s.id))];
+        if (!p) p = std::make_shared<Snap>();
+        p->shot = s;
+        if (!p->tex) p->tried = false;
+        if (!p->big) p->bigTried = false;
+        if (p->secs <= 0) p->secs = -1;
+        v.push_back(p);
+    }
+    if (S.alb && S.ai < (int)it->second.size()) for (int i = 0; i < (int)v.size(); i++) if (v[i] == it->second[S.ai]) { S.ai = i; break; }
+    playForget();
+}
+void albStop() {
+    playDrop();
+    { std::lock_guard<std::mutex> l(albMx); albQuit = true; }
+    albCv.notify_all();
+    if (albTh.joinable()) albTh.join();
+    albDrop();
+    gShots.clear();
 }
 
-void openAlb() { S.alb = true; S.ai = 0; S.av = false; requestBlur(); }
-
-void albPress(int b) {
-    int n = (int)shotsFor(U().games[detGame()].id).list.size();
-    if (b == B_B) { if (S.av) S.av = false; else S.alb = false; return; }
-    if (!n) return;
-    if (S.av) {
-        if (b == B_LEFT || b == B_L) S.ai = (S.ai + n - 1) % n;
-        else if (b == B_RIGHT || b == B_R) S.ai = (S.ai + 1) % n;
+void albAsk(int kind, const SnapP& p) {
+    if (kind == J_THUMB ? p->tried : kind == J_BIG ? p->bigTried : !p->shot.video || p->secs >= 0) return;
+    Job j;
+    j.kind = kind;
+    j.gen = albGen;
+    j.shot = p->shot;
+    for (auto& w : albWish) if (sameJob(w, j)) return;
+    albWish.push_back(j);
+}
+// 4 megs each, so 3 of em exist, tops. v = most wanted first, whoever isnt in there gets evicted
+void albBigs(const SnapP* v, int n) {
+    albKeep.assign(v, v + n);
+    if (n) return;
+    for (auto& p : albBig) { Snap::drop(p->big); p->bigTried = false; }
+    albBig.clear();
+}
+static int bigRank(const SnapP& p) { return (int)(std::find(albKeep.begin(), albKeep.end(), p) - albKeep.begin()); }
+static void gotBig(const SnapP& p, SDL_Texture* t) {
+    if (bigRank(p) >= std::min(3, (int)albKeep.size())) { if (t) SDL_DestroyTexture(t); return; }
+    while (albBig.size() >= 3) {
+        auto w = std::max_element(albBig.begin(), albBig.end(), [](const SnapP& a, const SnapP& b) { return bigRank(a) < bigRank(b); });
+        Snap::drop((*w)->big);
+        (*w)->bigTried = false;
+        albBig.erase(w);
+    }
+    p->big = t;
+    p->bigTried = true;
+    if (t) albBig.push_back(p);
+}
+void albWork(int mid, int room) {
+    static bool noThread = false;
+    if (!albTh.joinable() && !noThread) { try { albTh = std::thread(albWorker); } catch (...) { noThread = true; } }
+    std::vector<SnapP>& v = albList();
+    const int n = (int)v.size();
+    for (int k = 0; k < 2; k++) {
+        Job j;
+        {
+            std::lock_guard<std::mutex> l(albMx);
+            if (albDone.empty()) break;
+            j = albDone.front();
+            albDone.erase(albDone.begin());
+        }
+        SDL_Texture* t = j.pic ? texFromSurface(j.pic, true) : nullptr;
+        const int i = albFind(j.shot);
+        if (i >= 0 && j.kind == J_LEN) v[i]->secs = std::max(0.f, j.secs);
+        else if (i >= 0 && j.kind == J_THUMB && !v[i]->tried) { Snap::drop(v[i]->tex); v[i]->tex = t; v[i]->tried = true; }
+        else if (i >= 0 && j.kind == J_BIG && !v[i]->bigTried) gotBig(v[i], t);
+        else if (t) SDL_DestroyTexture(t);
+        if (j.kind == J_BIG) break;
+    }
+    for (int i = 0; i < n; i++) {
+        const int d = std::abs(i - mid);
+        if (std::min(d, n - d) > room && v[i]->tex && !v[i]->keep) { Snap::drop(v[i]->tex); v[i]->tried = false; }
+        v[i]->keep = false;
+    }
+    if (noThread) {
+        if (!albWish.empty()) { doJob(albWish.front()); albDone.push_back(albWish.front()); }
+        albWish.clear();
         return;
     }
-    if (b == B_A) S.av = true;
+    {
+        std::lock_guard<std::mutex> l(albMx);
+        albWant.clear();
+        for (auto& j : albWish) if (!sameJob(j, albBusy) && std::none_of(albDone.begin(), albDone.end(), [&](const Job& d) { return sameJob(d, j); })) albWant.push_back(j);
+    }
+    if (!albWish.empty()) albCv.notify_one();
+    albWish.clear();
+}
+
+void openAlb() {
+    u64v id = U().games[detGame()].id;
+    if (gAlbId != id) albDrop();
+    gAlbId = id;
+    S.alb = true; S.ai = 0; S.av = false;
+    albScroll.set(0);
+    requestBlur();
+}
+
+void albPress(int b) {
+    if (S.av) return playPress(b);
+    if (b == B_B) { S.alb = false; return; }
+    const int n = albCount(U().games[detGame()].id);
+    if (!n) return;
+    S.ai = std::max(0, std::min(S.ai, n - 1));
+    if (b == B_A) playOpen();
     else if (b == B_LEFT && S.ai > 0) S.ai--;
     else if (b == B_RIGHT && S.ai < n - 1) S.ai++;
     else if (b == B_UP && S.ai >= 3) S.ai -= 3;
-    else if (b == B_DOWN && S.ai + 3 < n) S.ai += 3;
+    else if (b == B_DOWN && S.ai / 3 < (n - 1) / 3) S.ai = std::min(S.ai + 3, n - 1);
 }
 
 void photoGlyph(float x, float y, float w, float h, Col c) {
@@ -470,25 +593,42 @@ void photoGlyph(float x, float y, float w, float h, Col c) {
     tri(x + 2.5f, y + h - 2.5f, x + w * .42f, y + h * .42f, x + w * .7f, y + h - 2.5f, c);
     circle(x + w * .72f, y + h * .32f, 1.8f, c);
 }
+std::string mss(float t) {
+    char s[16];
+    snprintf(s, sizeof(s), "%d:%02d", (int)t / 60, (int)t % 60);
+    return s;
+}
+static void clipTag(float xr, float yb, float secs) {
+    int t = (int)std::lround(secs);
+    std::string s = t > 0 ? mss((float)t) : "";
+    float w = t > 0 ? 38 + textW(s, 13, 1) : 32, x = xr - w, y = yb - 26;
+    rrect(x, y, w, 26, 9, hexc(0x0d0f14, 200));
+    tri(x + 11, y + 7.5f, x + 11, y + 18.5f, x + 20.5f, y + 13, WHITE);
+    text(s, 13, 1, x + 27, midY(y, 26, 13), WHITE);
+}
 
 void albDraw(float dt) {
     albA.t = S.alb && S.det ? 1.f : 0.f;
     albA.step(dt, 11);
-    albV.t = S.av && S.alb ? 1.f : 0.f;
-    albV.step(dt, 12);
-    if (albA.v < .01f) return;
     User& u = U();
     int gi = detGame();
-    if (gi >= (int)u.games.size()) return;
+    if (albA.v < .01f || gi >= (int)u.games.size()) return playDraw(dt);
     Game& g = u.games[gi];
-    Shots& sh = shotsFor(g.id);
-    int n = (int)sh.list.size();
+    if (gAlbId != g.id) { albDrop(); gAlbId = g.id; }
+    std::vector<SnapP>& sh = albList();
+    const int n = (int)sh.size(), rows = (n + 2) / 3;
+    S.ai = std::max(0, std::min(S.ai, n - 1));
+    // past 6 it gets taller so row 3 peeks out, para alam mong may kasunod pa
+    const float tw = THUMBW, th = tw * 9 / 16, rowH = th + 20, LH = n > 6 ? 454 : rowH * 2 - 20;
+    albScroll.t = clampf((S.ai / 3) * rowH - (LH - rowH) / 2, 0, std::max(0.f, rows * rowH - 20 - LH));
+    if (playShown() > .999f) { albScroll.v = albScroll.t; return playDraw(dt); }
+    albScroll.step(dt, 12);
     bool live = S.alb && !S.av;
     float k = clampf(albA.v, 0, 1), sa = gAlpha;
     gAlpha *= k;
     backdrop();
     if (live) addHit(0, 0, 1280, 720, [] { S.alb = false; });
-    const float W = 1060, H = 628, X = 640 - W / 2, Y = 46 + (1 - easeOut(k)) * 20;
+    const float W = ALBW, H = LH + 174, X = 640 - W / 2, Y = 360 - H / 2 + (1 - easeOut(k)) * 20;
     shadow(X, Y, W, H, 24, 30, 12, .16f);
     rrect(X, Y, W, H, 24, withA(WHITE, .95f));
     rring(X, Y, W, H, 24, 2.5f, WHITE);
@@ -497,41 +637,43 @@ void albDraw(float dt) {
     text("Album", 24, 1, X + 100, Y + 24, hexc(INK));
     text(g.name, 14, 1, X + 100, Y + 58, hexc(MUTE), 0, 600);
 
-    const float GX = X + 28, GY = Y + 104, tw = (W - 56 - 40) / 3, th = tw * 9 / 16, LH = H - 104 - 70;
+    const float GX = X + 28, GY = Y + 104;
     if (!n) {
-        emptyBox(EMO.at("none"), "No screenshots of this game yet", 640, Y + 300);
-        text("Press Capture while you play and they show up here", 13, 1, 640, Y + 340, hexc(MUTE), 1);
+        emptyBox(EMO.at("none"), "No photos or videos of this game yet", 640, Y + 300);
+        text("Press Capture while you play, or hold it for a video, and they show up here", 13, 1, 640, Y + 340, hexc(MUTE), 1);
     }
-    // more than 2 rows = scroll the grid so the pick stays on screen
-    static Anim scroll;
-    float rowH = th + 56, want = (S.ai / 3) * rowH - (LH - rowH) / 2;
-    int rows = (n + 2) / 3;
-    scroll.t = clampf(want, 0, std::max(0.f, rows * rowH - 16 - LH));
-    scroll.step(dt, 12);
-    bool loaded = false;
-    clip(X + 10, GY - 8, W - 20, LH + 8);
+    if (live) {
+        // whats on screen first, then a row under n a row above so its already there whichever way u scroll
+        const int r0 = std::max(0, (int)(albScroll.v / rowH)), r1 = (int)((albScroll.v + LH) / rowH) + 1;
+        const int from = std::min(n, r0 * 3), seen = std::min(n, r1 * 3), to = std::min(n, seen + 3);
+        for (int i = from; i < seen; i++) albAsk(J_THUMB, sh[i]);
+        for (int i = from; i < seen; i++) albAsk(J_LEN, sh[i]);
+        for (int i = seen; i < to; i++) albAsk(J_THUMB, sh[i]);
+        for (int i = std::max(0, from - 3); i < from; i++) albAsk(J_THUMB, sh[i]);
+        albWork((from + to) / 2, (to - from) / 2 + 7);
+    }
+    clip(X + 10, GY - 10, W - 20, LH + 20);
     for (int i = 0; i < n; i++) {
-        float x = GX + (i % 3) * (tw + 20), y = GY + (i / 3) * rowH - scroll.v;
-        if (y > GY + LH || y + rowH < GY - 8) continue;
+        float x = GX + (i % 3) * (tw + 20), y = GY + (i / 3) * rowH - albScroll.v;
+        if (y > GY + LH + 10 || y + rowH < GY - 10) continue;
         bool on = i == S.ai;
-        // one thumb per frame, whatever's visible first
-        if (!sh.tried[i] && !loaded) { sh.tried[i] = true; loaded = true; sh.thumb[i] = roundedTex(platAlbumThumb(sh.list[i]), 12 * 320 / tw); }
+        const Snap& p = *sh[i];
         shadow(x, y, tw, th, 12, 12, 4, on ? .18f : .08f);
-        if (sh.thumb[i]) img(sh.thumb[i], x, y, tw, th);
-        else rrect(x, y, tw, th, 12, hexc(0xeef1f5, (Uint8)(sh.tried[i] ? 255 : 120 + 80 * std::sin(gT * 4 + i))));
+        if (p.tex) roundCover(p.tex, x, y, tw, th, 12);
+        else {
+            rrect(x, y, tw, th, 12, hexc(0xeef1f5, (Uint8)(p.tried ? 255 : 120 + 80 * std::sin(gT * 4 + i))));
+            if (p.tried) photoGlyph(x + tw / 2 - 16, y + th / 2 - 12, 32, 24, hexc(0xc3cad4));
+        }
         rring(x, y, tw, th, 12, 2, withA(WHITE, .8f));
+        if (p.shot.video) clipTag(x + tw - 10, y + th - 10, p.secs);
         if (on) focusRing(x, y, tw, th, 12, 5);
-        i64 t = sh.list[i].t;
-        struct tm tm = tmL(t);
-        text(std::string(WD3[tm.tm_wday]) + " " + dShort(t), 14, 1, x + 4, y + th + 12, hexc(on ? INK : MUTE));
-        text(hm(tm.tm_hour * 60 + tm.tm_min), 13, 1, x + tw - 4, y + th + 12, hexc(MUTE), 2);
-        if (live) addHit(x, y, tw, th + 40, [i] { if (S.ai == i) S.av = true; else S.ai = i; });
+        if (live) addHit(x, y, tw, th, [i] { if (S.ai == i) albPress(B_A); else S.ai = i; });
     }
     noclip();
 
     float fy = Y + H - 42;
     text("From your Album, sorted newest first", 13, 1, X + 30, fy - lineH(13, 1) * .5f + 10, hexc(MUTE));
-    std::vector<std::pair<std::string, std::string>> Hn = {{"A", "View"}, {"✥", "Move"}, {"B", "Back"}};
+    std::vector<std::pair<std::string, std::string>> Hn = {{"A", n && sh[S.ai]->shot.video ? "Play" : "View"}, {"✥", "Move"}, {"B", "Back"}};
     float hw = 0;
     for (auto& h : Hn) hw += 27 + textW(h.second, 14, 1) + 22;
     float hx = X + W - 30 - hw + 22;
@@ -541,36 +683,6 @@ void albDraw(float dt) {
         if (live) addHit(hx, fy - 4, iw, 30, [kk] { albPress(kk == "A" ? B_A : kk == "B" ? B_B : B_RIGHT); });
         hx += iw + 22;
     }
-
-    // full screen viewer. the big jpeg only decodes when u actually open it
-    if (albV.v > .01f && n) {
-        int ai = std::min(S.ai, n - 1);
-        if (gBigI != ai || gBigId != g.id) {
-            if (gBig) SDL_DestroyTexture(gBig);
-            gBig = roundedTex(platAlbumImage(sh.list[ai]), 14 * 1280 / 1120.f);
-            gBigI = ai;
-            gBigId = g.id;
-        }
-        float v = clampf(albV.v, 0, 1), s2 = gAlpha;
-        gAlpha = s2 * v;
-        rrect(0, 0, 1280, 720, 0, hexc(0x0d0f14, 235));
-        if (S.av) addHit(0, 0, 1280, 720, [] { S.av = false; });
-        float iw = 1120 * (.94f + .06f * easeOut(v)), ih = iw * 9 / 16, ix = 640 - iw / 2, iy = 330 - ih / 2;
-        if (gBig) img(gBig, ix, iy, iw, ih);
-        else if (sh.thumb[ai]) img(sh.thumb[ai], ix, iy, iw, ih);
-        text(std::to_string(ai + 1) + " / " + std::to_string(n), 15, 1, 640, 676, withA(WHITE, .8f), 1);
-        std::vector<std::pair<std::string, std::string>> H2 = {{"◀▶", "Browse"}, {"B", "Back"}};
-        float hx2 = 1200;
-        for (int j = (int)H2.size() - 1; j >= 0; j--) hx2 -= 27 + textW(H2[j].second, 14, 1) + (j ? 22 : 0);
-        for (auto& h : H2) hx2 += hintItem(h.first, h.second, hx2, 668, withA(WHITE, .9f)) + 22;
-        for (int side : {-1, 1}) {
-            float ax = side < 0 ? 36 : 1244, ay = 330;
-            circle(ax, ay, 22, withA(WHITE, .14f));
-            if (side < 0) tri(ax - 6, ay, ax + 4, ay - 8, ax + 4, ay + 8, WHITE);
-            else tri(ax + 6, ay, ax - 4, ay - 8, ax - 4, ay + 8, WHITE);
-            if (S.av) addHit(ax - 26, ay - 26, 52, 52, [side] { albPress(side < 0 ? B_LEFT : B_RIGHT); });
-        }
-        gAlpha = s2;
-    }
+    playDraw(dt);
     gAlpha = sa;
 }

@@ -1,22 +1,21 @@
-# makes romfs/img/ic_rank.png, the gold trophy for top games. same chunky look as the other dock icons:
-# cream outline, gold fill, brown "3d" edge underneath. run from the project root: python tools/make_trophy.py
+# makes romfs/img/ic_rank.png, run it from the repo root. same chunky look as the other dock icons: cream outline, gold, brown "3d" edge
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
-S = 4            # draw big then shrink = free antialiasing
+S = 4   # draw big then shrink = free antialiasing
 N = 144 * S
 
 def shape():
     m = Image.new("L", (N, N), 0)
     d = ImageDraw.Draw(m)
     s = lambda *v: [x * S for x in v]
-    # handles first so the cup covers their inner half
+    # handles first so the cup covers their inner half. then its just top, belly, stem, base in that order
     for cx in (40, 104):
         d.ellipse(s(cx - 15, 36, cx + 15, 66), fill=255)
         d.ellipse(s(cx - 7, 44, cx + 7, 58), fill=0)
-    d.rounded_rectangle(s(40, 26, 104, 58), radius=6 * S, fill=255)       # cup top
-    d.ellipse(s(40, 30, 104, 90), fill=255)                              # cup belly
-    d.rectangle(s(64, 80, 80, 98), fill=255)                             # stem
-    d.rounded_rectangle(s(46, 94, 98, 112), radius=6 * S, fill=255)      # base
+    d.rounded_rectangle(s(40, 26, 104, 58), radius=6 * S, fill=255)
+    d.ellipse(s(40, 30, 104, 90), fill=255)
+    d.rectangle(s(64, 80, 80, 98), fill=255)
+    d.rounded_rectangle(s(46, 94, 98, 112), radius=6 * S, fill=255)
     return m
 
 def grow(m, px):
@@ -56,7 +55,6 @@ for y in range(N):
 grad.putalpha(cup)
 out.alpha_composite(grad)
 
-# shiny bits: a highlight on the cup and a lil star in the middle
 hl = Image.new("L", (N, N), 0)
 ImageDraw.Draw(hl).rounded_rectangle([50 * S, 32 * S, 60 * S, 58 * S], radius=5 * S, fill=200)
 out.alpha_composite(solid((255, 251, 232), ImageChops.multiply(hl, cup)))

@@ -37,16 +37,22 @@ static void rightHint(const std::string& k, const std::string& a) {
     float wa = textW(a, 13, 1), x = VX + VW - wa;
     text(a, 13, 1, x, midY(VY + 6, 44, 13), hexc(MUTE));
     btGlyph(k, x - 27, VY + 6 + 11.5f, hexc(INK));
+    addHit(x - 39, VY + 6, VX + VW - x + 51, 44, [] { appPress(B_Y); });
 }
-static void dashH(float x0, float x1, float y, Col c) { for (float x = x0; x < x1; x += 9) rrect(x, y - 1, std::min(5.f, x1 - x), 2, 1, c); }
+static void dashH(float x0, float x1, float y, Col c) { dashRow(x0, x1, y, 9, 5, c); }
+// days before the first play r just filler so the calendar gets its full year. never average over those
+static int firstPlay(const User& u) {
+    for (size_t i = 0; i < u.days.size(); i++) if (u.days[i].tot) return (int)i;
+    return 0;
+}
+static int rowsFor(size_t n, int cap) { return (int)n > cap ? cap - 1 : (int)n; }
+static void moreRow(size_t n, int shown, float x, float y) { if ((int)n > shown) text("+" + num((long)n - shown) + " more", 14, 1, x, y, hexc(MUTE)); }
 
-// =================================================================== records
 struct Bucket { std::string lab, lng; int mins = 0; std::map<int, int> per; int played = 0, n = 0; };
 static std::vector<Bucket> REC;
 static const char* SCALES[3] = {"Days", "Months", "Years"};
 
 static void recBuild() {
-    // months/years mode loops every day of the year thru gmtime, doing that 60x a sec was lowkey wasteful
     static int kU = -1, kS = -1, kG = -1;
     if (kU == gUi && kS == S.rs && kG == gDataGen && !REC.empty()) {
         if (S.rb < 0 || S.rb >= (int)REC.size()) S.rb = (int)REC.size() - 1;
@@ -56,8 +62,10 @@ static void recBuild() {
     REC.clear();
     User& u = U();
     int N = (int)u.days.size();
+    i64 t0 = u.days[firstPlay(u)].t;
     auto add = [&](Bucket& b, const Day& d) {
-        b.mins += d.tot; b.n++;
+        b.mins += d.tot;
+        if (d.t >= t0) b.n++;
         if (d.tot) b.played++;
         for (auto& kv : d.per) b.per[kv.first] += kv.second;
     };
@@ -81,7 +89,7 @@ static void recBuild() {
             REC.push_back(b);
         }
     } else {
-        int y0 = tmL(u.days.front().t).tm_year + 1900, y1 = tmL(gToday).tm_year + 1900;
+        int y0 = tmL(t0).tm_year + 1900, y1 = tmL(gToday).tm_year + 1900;
         for (auto& g : u.games) if (g.first) y0 = std::min(y0, tmL(g.first).tm_year + 1900);
         y0 = std::max(y0, y1 - 9);
         for (int y = y0; y <= y1; y++) {
@@ -115,35 +123,36 @@ void recDraw(float) {
     seg(666, VY + 6, {"Days", "Months", "Years"}, S.rs, [](int i) { S.rs = i; S.rb = -1; });
     rightHint("Y", "Days, months or years");
 
-    int n = (int)REC.size(), mx = 1, tot = 0;
-    for (auto& b : REC) { mx = std::max(mx, b.mins); tot += b.mins; }
-    float avg = (float)tot / n;
-    const float top = VY + 72, bot = VY + 288, slot = VW / n, bw = std::min(slot * .74f, 90.f);
+    int n = (int)REC.size(), mx = 1, tot = 0, cnt = 0;
+    for (auto& b : REC) { mx = std::max(mx, b.mins); tot += b.mins; cnt += b.n > 0; }
+    float avg = (float)tot / std::max(1, cnt);
+    std::string al = "Average " + dur((int)std::lround(avg));
+    const float aw = textW(al, 12, 1) + 16, gw = VW - aw - 8;
+    const float top = VY + 72, bot = VY + 288, slot = gw / n, bw = std::min(slot * .74f, 90.f);
     for (int i = 0; i < n; i++) {
         float cx = VX + slot * (i + .5f), x = cx - bw / 2;
         bool sel = i == S.rb;
         if (sel) { rrect(x - 4, top - 6, bw + 8, bot - top + 12, 10, withA(WHITE, .9f)); rring(x - 4, top - 6, bw + 8, bot - top + 12, 10, 3, hexc(0xa78bfa)); }
         std::vector<std::pair<int, int>> segs(REC[i].per.begin(), REC[i].per.end());
         std::sort(segs.begin(), segs.end(), [](auto& a, auto& b) { return a.second > b.second; });
-        float y = bot;
+        float y = bot, crumbs = 0;   // too thin to see one by one, but 60 of em is still 60 hours. one gray block for everybody
         for (auto& s : segs) {
             float h = (bot - top) * s.second / mx;
-            if (h < 1) continue;
+            if (h < 1) { crumbs += h; continue; }
             Col c = u.games[s.first].col;
             if (!sel) c = mixc(c, WHITE, .45f);
             rrect(x, y - h, bw, std::max(2.f, h - 2), std::min(6.f, bw / 3), c);
             y -= h;
         }
+        if (crumbs >= 1) rrect(x, y - crumbs, bw, std::max(2.f, crumbs - 2), std::min(6.f, bw / 3), mixc(hexc(0xc9cfd7), WHITE, sel ? 0 : .45f));
         text(REC[i].lab, 12, 1, cx, bot + 10, hexc(sel ? INK : 0xaab1bc), 1);
         int k = i;
         addHit(x - 4, top, bw + 8, bot - top + 30, [k] { S.rb = k; });
     }
     float ay = bot - (bot - top) * avg / mx;
-    dashH(VX, VX + VW, ay, hexc(0xb9c0ca));
-    std::string al = "Average " + dur((int)std::lround(avg));
-    float aw = textW(al, 12, 1) + 16;
-    rrect(VX + VW - aw - 4, ay - 11, aw, 22, 11, withA(WHITE, .95f));
-    text(al, 12, 1, VX + VW - aw / 2 - 4, ay - lineH(12, 1) * .5f, hexc(MUTE), 1);
+    dashH(VX + slot * (n - cnt), VX + gw + 8, ay, hexc(0xb9c0ca));
+    rrect(VX + VW - aw, ay - 11, aw, 22, 11, withA(WHITE, .95f));
+    text(al, 12, 1, VX + VW - aw / 2, ay - lineH(12, 1) * .5f, hexc(MUTE), 1);
 
     const float cy = VY + 338, ch = 174;
     card(VX, cy, 268, ch);
@@ -155,7 +164,9 @@ void recDraw(float) {
     card(VX + 284, cy, 554, ch);
     text("Games played", 13, 1, VX + 304, cy + 22, hexc(MUTE));
     if (list.empty()) text(EMO.at("sleep"), 16, 1, VX + 304, cy + 70, hexc(MUTE));
-    for (int i = 0; i < (int)list.size() && i < 4; i++) {
+    int show = rowsFor(list.size(), 4);
+    moreRow(list.size(), show, VX + 354, cy + 48 + show * 28);
+    for (int i = 0; i < show; i++) {
         float ry = cy + 46 + i * 28;
         Game& g = u.games[list[i].first];
         if (i < 3) medal("total", i + 1, VX + 302, ry - 2, 24);
@@ -172,7 +183,9 @@ void recDraw(float) {
     for (auto& b : REC) played += b.played;
     const char* unit = S.rs == 0 ? "day" : S.rs == 1 ? "month" : "year";
     std::string L[4] = {"Total shown", std::string("Average per ") + unit, std::string("Best ") + unit, "Days played"};
-    std::string V[4] = {dur(tot), dur((int)std::lround(avg)), REC[bi].mins ? REC[bi].lng : "–", num(played)};
+    std::string best = REC[bi].mins ? REC[bi].lng : "–";
+    if (REC[bi].mins && !S.rs) best.resize(best.size() - 5);
+    std::string V[4] = {dur(tot), dur((int)std::lround(avg)), best, num(played)};
     for (int i = 0; i < 4; i++) {
         float fx = VX + 874 + (i % 2) * 152, fy = cy + 22 + (i / 2) * 64;
         text(L[i], 13, 1, fx, fy, hexc(MUTE), 0, 145);
@@ -180,7 +193,6 @@ void recDraw(float) {
     }
 }
 
-// =================================================================== calendar
 static const Uint32 HEAT[5] = {0xfde9c4, 0xfbd796, 0xf8bf4f, 0xee9a1a, 0xc25a0c};
 static int heatLv(int m) { return m < 30 ? 0 : m < 60 ? 1 : m < 120 ? 2 : m < 240 ? 3 : 4; }
 
@@ -189,7 +201,7 @@ static void calClamp() {
     if (S.cd < 0 || S.cd >= N) S.cd = N - 1;
 }
 
-// local seconds for y / month (0 based, can overflow either way) / day. no timezone, everything here is "utc = local"
+// m0 counts from 0 n can overflow either way. no timezones, everything in here is local time pretending to be utc
 static i64 ymd(int y, int m0, int d) {
     y += m0 >= 0 ? m0 / 12 : (m0 - 11) / 12;
     m0 = ((m0 % 12) + 12) % 12;
@@ -201,7 +213,6 @@ static i64 ymd(int y, int m0, int d) {
 }
 static int monthDays(int y, int m0) { return (int)((ymd(y, m0 + 1, 1) - ymd(y, m0, 1)) / 86400); }
 
-// jump a whole month but keep the same day number (clamped for short months)
 void calShiftMonth(int dm) {
     User& u = U();
     calClamp();
@@ -223,36 +234,47 @@ void calPress(int b) {
     S.cd = std::max(0, std::min(N - 1, S.cd));
 }
 
-// how far a rounded rect's edge sits in from the top/bottom at dx px from the side
 static float rrInset(float dx, float r) {
     if (dx >= r) return 0;
     float k = r - dx;
     return r - std::sqrt(std::max(0.f, r * r - k * k));
 }
 
-// day cell fills up like a lil glass of water the more u played. water + wave r ONE strip now, cut to the cell's
-// rounded corners column by column, so no more seams on the sides like the old quad version had
+// water n wave r ONE strip, cut to the rounded corners column by column. split em up n the seams come back
 static void liquidCell(float x, float y, float w, float h, int mins, bool dim, int dayNum, bool sel, int seed) {
     rrect(x, y, w, h, 8, withA(WHITE, dim ? .35f : .75f));
+    float wet = y + h;
     if (mins > 0 && !dim) {
         Col c = hexc(HEAT[heatLv(mins)]);
         float f = clampf(.22f + .78f * mins / 300.f, .22f, 1.f), top = y + h - h * f, ph = gT * 1.6f + seed * .7f;
+        auto wave = [&](float t) { return top + 3 + std::sin(ph + t * 16 * .55f) * 2.6f; };
         const int n = std::max(16, (int)std::ceil(w / 2));
         float xs[160], tp[160], bt[160];
         int m = std::min(n, 159);
         for (int i = 0; i <= m; i++) {
             float t = (float)i / m, xx = x + w * t, in = rrInset(std::min(xx - x, x + w - xx), 8);
             xs[i] = xx;
-            tp[i] = std::max(y + in, top + 3 + std::sin(ph + t * 16 * .55f) * 2.6f);
+            tp[i] = std::max(y + in, wave(t));
             bt[i] = y + h - in;
         }
         strip(xs, tp, bt, m + 1, c);
+        wet = std::round(wave(18 / w));
     }
     bool darkText = mins > 0 && heatLv(mins) >= 3 && !dim;
+    const std::string dn = std::to_string(dayNum);
+    const Col dry = hexc(dim ? 0xb8bec8 : MUTE);
     if (sel) {
         circle(x + 15, y + 15, 10, hexc(0x8b5cf6));
-        text(std::to_string(dayNum), 12, 1, x + 15, y + 15 - lineH(12, 1) * .5f, WHITE, 1);
-    } else text(std::to_string(dayNum), 13, 1, x + 10, y + 7, darkText ? withA(WHITE, .9f) : hexc(dim ? 0xb8bec8 : MUTE));
+        text(dn, 12, 1, x + 15, y + 15 - lineH(12, 1) * .5f, WHITE, 1);
+    } else if (!darkText || wet > y + 24) text(dn, 13, 1, x + 10, y + 7, dry);
+    else {
+        // white on the dry part was basically invisible, so only the half thats under water goes white
+        clip(0, 0, 1280, wet);
+        text(dn, 13, 1, x + 10, y + 7, dry);
+        clip(0, wet, 1280, 720);
+        text(dn, 13, 1, x + 10, y + 7, withA(WHITE, .9f));
+        noclip();
+    }
     if (mins > 0 && !dim) text(dur(mins), 13, 1, x + w - 9, y + h - 9 - lineH(13, 1), darkText ? WHITE : hexc(INK), 2);
 }
 
@@ -292,12 +314,11 @@ static void calMonth() {
     }
 }
 
-// ------------------------------------------------------------------ year ring
 static const char* RZ[4] = {"Year", "Month", "Week", "Day"};
 static const char* MONL[12] = {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"};
 static const char* WD3[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 static const float PI_ = 3.14159265f;
-// own bright palette for the ring, icon colours were way too samey (everything was brownish red lol)
+// own palette for the ring, the icon colors were genuinely all brownish red. parang lupa
 static const Uint32 RPAL[18] = {0x8b5cf6, 0x22d3ee, 0xf472b6, 0xf59e0b, 0x34d399, 0x60a5fa, 0xfb7185, 0xa3e635, 0xc084fc,
                                 0x2dd4bf, 0xfb923c, 0x818cf8, 0xfacc15, 0x4ade80, 0xe879f9, 0x38bdf8, 0xf87171, 0x94a3b8};
 static Col rc(int gi) { return hexc(RPAL[gi % 18]); }
@@ -307,7 +328,6 @@ static std::vector<std::pair<int, int>> sortedPer(const Day& d) {
     std::stable_sort(l.begin(), l.end(), [](const std::pair<int, int>& a, const std::pair<int, int>& b) { return a.second > b.second; });
     return l;
 }
-// one slice per game stacked outwards, so the bars hug the middle circle instead of ending flat
 static void stackSeg(float cx, float cy, float a, float hw, float r0, const Day& d, float len, bool sel) {
     float sc = d.tot ? len / d.tot : 0, r = r0;
     for (auto& gm : sortedPer(d)) {
@@ -323,18 +343,26 @@ static std::string ringTitle(const Day& d) {
     if (S.rz == 2) return "Week of " + dShort(d.t - (i64)((st.tm_wday + 6) % 7) * 86400);
     return dLong(d.t);
 }
-static int nowMin() { return (int)((platNow() + platUtcOffset() - gToday) / 60); }
+static void ringHit(float cx, float cy, float r0, float r1, int i0, int n) {
+    addHit(cx - r1, cy - r1, r1 * 2, r1 * 2, [=] {
+        float dx = gTapX - cx, dy = gTapY - cy, r = std::sqrt(dx * dx + dy * dy), a = std::atan2(dx, -dy) / (PI_ * 2);
+        int i = i0 + std::min(n - 1, (int)((a < 0 ? a + 1 : a) * n));
+        if (r >= r0 && r <= r1 && i >= 0 && i < (int)U().days.size()) S.cd = i;
+    });
+}
+static int nowMin() { return std::max(0, std::min(1439, (int)((nowL() - gToday) / 60))); }
 
 static void ringYear(User& u, float cx, float cy, const struct tm& st) {
     const float r0 = 70, R = 104;
     int y = st.tm_year + 1900, N = (int)u.days.size();
     int from = std::max(0, dayIndex(ymd(y, 0, 1))), to = std::min(N - 1, dayIndex(ymd(y, 11, 31)));
-    auto ya = [](float yd) { return (-90 + yd / 365 * 360) * PI_ / 180; };
-    float hw = PI_ / 365 * .8f;
-    // the picked month gets a soft band behind it
+    const float yl = (float)((ymd(y + 1, 0, 1) - ymd(y, 0, 1)) / 86400);
+    auto ya = [yl](float yd) { return (-90 + yd / yl * 360) * PI_ / 180; };
+    float hw = PI_ / yl * .8f;
     float m0 = (float)((ymd(y, st.tm_mon, 1) - ymd(y, 0, 1)) / 86400), m1 = m0 + monthDays(y, st.tm_mon);
     sector(cx, cy, r0 - 2, r0 + R + 4, ya(m0) - hw, ya(m1) - hw, hexc(0xede9fe, 200));
     arcStroke(cx, cy, r0 - 4, 0, PI_ * 2, 2, hexc(0xe3e7ec));
+    ringHit(cx, cy, r0 - 10, r0 + R + 8, dayIndex(ymd(y, 0, 1)), (int)yl);
     for (int i = from; i <= to && i >= 0; i++) {
         const Day& dd = u.days[i];
         if (!dd.tot) continue;
@@ -366,6 +394,7 @@ static void ringMonth(User& u, float cx, float cy, const Day& d, const struct tm
     i64 first = d.t - (i64)(st.tm_mday - 1) * 86400;
     float hw = PI_ / nd * .78f;
     arcStroke(cx, cy, r0 - 4, 0, PI_ * 2, 2, hexc(0xe3e7ec));
+    ringHit(cx, cy, r0 - 10, r0 + R + 34, dayIndex(first), nd);
     for (int i = 0; i < nd; i++) {
         i64 t = first + (i64)i * 86400;
         int di = dayIndex(t);
@@ -374,12 +403,10 @@ static void ringMonth(User& u, float cx, float cy, const Day& d, const struct tm
         if (s) sector(cx, cy, r0 - 2, r0 + R + 6, a - hw - .02f, a + hw + .02f, hexc(0xede9fe, 220));
         if (ok && u.days[di].tot) stackSeg(cx, cy, a, hw, r0, u.days[di], 6 + std::min(1.f, u.days[di].tot / 300.f) * R, s);
         else sector(cx, cy, r0, r0 + 4, a - hw, a + hw, hexc(ok ? 0xdde2e8 : 0xeef0f3));
-        // only a few numbers so its not a wall of digits
         bool show = s || i == 0 || (i + 1) % 5 == 0 || t == gToday;
         float lx = cx + ca * (r0 + R + 20), ly = cy + sa * (r0 + R + 20);
         if (s) circle(lx, ly, 12, hexc(0x8b5cf6));
         if (show) text(std::to_string(i + 1), 11, 1, lx, ly - lineH(11, 1) * .5f, s ? WHITE : hexc(ok ? MUTE : 0xc8cdd5), 1);
-        if (ok) addHit(cx + ca * (r0 + 50) - 18, cy + sa * (r0 + 70) - 18, 36, 36, [di] { S.cd = di; });
     }
     text(std::string(WD3[st.tm_wday]) + " " + std::to_string(st.tm_mday) + " " + MON3[st.tm_mon], 13, 1, cx, cy - 40, hexc(MUTE), 1);
     text(dur(d.tot), 24, 1, cx, cy - 18, hexc(INK), 1);
@@ -416,7 +443,6 @@ static void ringDay(float cx, float cy, const Day& d) {
     const float R = 128;
     auto am = [](float m) { return -PI_ / 2 + m / 1440 * PI_ * 2; };
     arcStroke(cx, cy, R, 0, PI_ * 2, 30, hexc(0xf1f3f7));
-    // night gets a lil blue tint, day gets yellow, so u can read it at a glance
     arcStroke(cx, cy, R + 23, am(0), am(360), 4, hexc(0xc7d2fe));
     arcStroke(cx, cy, R + 23, am(1320), am(1440), 4, hexc(0xc7d2fe));
     arcStroke(cx, cy, R + 23, am(360), am(1080), 4, hexc(0xfde68a));
@@ -428,7 +454,13 @@ static void ringDay(float cx, float cy, const Day& d) {
             text(b, 12, 1, lx, ly - lineH(12, 1) * .5f, hexc(h % 6 ? 0xaab1bc : MUTE), 1);
         } else circle(lx, ly, 1.5f, hexc(0xd0d6de));
     }
-    for (auto& sp : d.spans) arcStroke(cx, cy, R, am((float)sp.a), std::max(am((float)sp.b), am((float)sp.a) + .03f), 30, rc(sp.game), true);
+    for (auto& sp : d.spans) {
+        // round ends stick out 27 min on both sides, so pull em in. too short for round ends = square ones
+        float a = std::min(am((float)sp.a), am(1440) - .03f), b = std::max(am((float)sp.b), a + .03f), in = 15 / R;
+        bool fits = b - a > in * 2;
+        if (!fits) in = 0;
+        arcStroke(cx, cy, R, a + in, b - in, 30, rc(sp.game), fits);
+    }
     if (d.t == gToday) {
         float a = am((float)nowMin());
         line(cx + std::cos(a) * (R - 22), cy + std::sin(a) * (R - 22), cx + std::cos(a) * (R + 22), cy + std::sin(a) * (R + 22), 2.5f, hexc(0xef4444));
@@ -449,7 +481,6 @@ static void calRing(float dt) {
     if (ringLastZ != S.rz) { ringLastZ = S.rz; gRingA.set(0); }
     gRingA.t = 1;
     gRingA.step(dt, 12);
-    // the site zooms in too, sdl cant scale a whole drawing so we just fade. still feels nice
     float sa0 = gAlpha;
     gAlpha *= .3f + .7f * easeOut(gRingA.v);
     if (S.rz == 0) ringYear(u, cx, cy, st);
@@ -457,34 +488,33 @@ static void calRing(float dt) {
     else if (S.rz == 2) ringWeek(u, cx, cy, d, st);
     else ringDay(cx, cy, d);
     gAlpha = sa0;
-    // same segmented control as everywhere else, ▲▼ walks thru it
     float w = 8;
     for (auto z : RZ) w += textW(z, 14, 1) + 30;
     btGlyph("▲▼", VX + 4, VY + 70.5f, hexc(MUTE));
     seg(VX + 34 + w / 2, VY + 59, {RZ[0], RZ[1], RZ[2], RZ[3]}, S.rz, [](int i) { S.rz = i; });
 }
 
-// ------------------------------------------------------------------ time of day
-// when do u play: weekday x hour heatmap over the last 90 days, a few facts, then the picked day as one 24h strip
 static void calClock() {
     User& u = U();
-    int N = (int)u.days.size(), from = std::max(0, N - 90);
+    // 91 = 13 whole weeks, so every weekday gets the same number of turns
+    int N = (int)u.days.size(), from = std::max(0, N - 91);
     const Day& sel = u.days[S.cd];
     static int H[7][24];
     static int cacheGen = -1, cacheUser = -1;
-    static int tot = 0, night = 0, morning = 0;
+    static int tot = 0, night = 0, morning = 0, noon = 0;
     if (cacheGen != gDataGen || cacheUser != gUi) {
         cacheGen = gDataGen; cacheUser = gUi;
         memset(H, 0, sizeof(H));
-        tot = night = morning = 0;
+        tot = night = morning = noon = 0;
         for (int i = from; i < N; i++) {
             int w = (tmL(u.days[i].t).tm_wday + 6) % 7;
             for (auto& sp : u.days[i].spans)
                 for (int m = sp.a; m < sp.b; m++) {
                     int h = (m / 60) % 24;
                     H[w][h]++; tot++;
-                    if (h >= 21 || h < 3) night++;
-                    else if (h >= 5 && h < 12) morning++;
+                    if (h >= 21 || h < 5) night++;
+                    else if (h < 12) morning++;
+                    else if (h < 18) noon++;
                 }
         }
     }
@@ -495,8 +525,8 @@ static void calClock() {
             if (H[w][h] > mx) { mx = H[w][h]; pw = w; ph = h; }
         }
     static const char* WK[7] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
-    const float x0 = VX + 46, x1 = VX + 764, y0 = VY + 116, cw = (x1 - x0) / 24, chh = 24, gap = 3;
-    text("Last 90 days", 13, 1, x1, VY + 70, hexc(MUTE), 2);
+    const float x0 = VX + 46, x1 = VX + 744, y0 = VY + 116, cw = (x1 - x0) / 24, chh = 24, gap = 3;
+    text("Last 13 weeks", 13, 1, x1, VY + 70, hexc(MUTE), 2);
     for (int h = 0; h < 24; h += 3) {
         char b[8];
         snprintf(b, sizeof(b), "%02d:00", h);
@@ -511,26 +541,29 @@ static void calClock() {
             rrect(x + 1.5f, y, cw - 3, chh, 6, v > 0 ? mixc(hexc(0xede9fe), hexc(0x7c3aed), std::pow(v, .7f)) : hexc(0xf1f3f7));
         }
     }
-    rring(x0 + ph * cw - 1, y0 + pw * (chh + gap) - 2.5f, cw + 2, chh + 5, 8, 2.5f, hexc(INK));
+    if (tot) rring(x0 + ph * cw - 1, y0 + pw * (chh + gap) - 2.5f, cw + 2, chh + 5, 8, 2.5f, hexc(INK));
     int busiest = 0;
     for (int w = 1; w < 7; w++) if (dayTot[w] > dayTot[busiest]) busiest = w;
     float sy = y0 + 7 * (chh + gap) + 12;
+    int eve = tot - night - morning - noon, most = std::max({night, morning, noon, eve});
     std::string fl[3] = {"Peak time", "Busiest day", "You are"};
     std::string fv[3] = {tot ? std::string(WK[pw]) + " " + hm(ph * 60) + "–" + hm(ph * 60 + 60) : "–", tot ? WK[busiest] : "–",
-                         !tot ? "–" : night > tot * .35f ? "A night owl" : morning > tot * .35f ? "An early bird" : "An evening player"};
+                         !tot ? "–" : most == night ? "A night owl" : most == morning ? "An early bird" : most == noon ? "An afternoon player" : "An evening player"};
     for (int i = 0; i < 3; i++) {
         float fx = x0 + i * 230;
         if (i) rrect(fx - 16, sy + 6, 2, 30, 1, hexc(0xd3d9e1));
         text(fl[i], 12, 1, fx, sy + 2, hexc(MUTE));
         text(fv[i], 16, 1, fx, sy + 20, hexc(INK), 0, 210);
     }
-    // the picked day as one 24h strip
     float by = VY + VH - 66, bx0 = x0, bw = x1 - x0;
     card(VX, by - 30, 764, 96, 12);
     text(dLong(sel.t), 13, 1, VX + 20, by - 18, hexc(INK));
     text(sel.tot ? dur(sel.tot) : "No play", 13, 1, VX + 744, by - 18, hexc(MUTE), 2);
     rrect(bx0, by + 6, bw, 22, 8, hexc(0xf1f3f7));
-    for (auto& sp : sel.spans) rrect(bx0 + bw * sp.a / 1440, by + 6, std::max(6.f, bw * (sp.b - sp.a) / 1440), 22, 6, rc(sp.game));
+    for (auto& sp : sel.spans) {
+        float len = std::max(6.f, bw * (sp.b - sp.a) / 1440);
+        rrect(std::min(bx0 + bw * sp.a / 1440, bx0 + bw - len), by + 6, len, 22, 6, rc(sp.game));
+    }
     for (int h = 0; h <= 24; h += 6) {
         char b[4];
         snprintf(b, sizeof(b), "%02d", h);
@@ -559,31 +592,36 @@ void calDraw(float dt) {
     if (!d.tot) { text(EMO.at("sleep"), 18, 1, rx + 20, VY + 168, hexc(MUTE)); text("No play this day", 14, 1, rx + 20, VY + 198, hexc(MUTE)); }
     float ly = VY + 164;
     if (S.cs == 2 || (S.cs == 1 && S.rz == 3)) {
-        for (size_t i = 0; i < d.spans.size() && i < 6; i++) {
+        int show = rowsFor(d.spans.size(), 6);
+        for (int i = 0; i < show; i++) {
             Game& g = u.games[d.spans[i].game];
             circle(rx + 26, ly + 10, 5, rc(d.spans[i].game));
             text(g.name, 14, 1, rx + 54, ly + 2, hexc(INK), 0, rw - 180);
             text(hm(d.spans[i].a) + "–" + hm(d.spans[i].b), 13, 1, rx + rw - 20, ly + 3, hexc(MUTE), 2);
             ly += 30;
         }
+        moreRow(d.spans.size(), show, rx + 54, ly + 2);
     } else {
         std::vector<std::pair<int, int>> l(d.per.begin(), d.per.end());
         std::sort(l.begin(), l.end(), [](auto& a, auto& b) { return a.second > b.second; });
-        for (size_t i = 0; i < l.size() && i < 6; i++) {
+        int show = rowsFor(l.size(), 6);
+        for (int i = 0; i < show; i++) {
             Game& g = u.games[l[i].first];
             circle(rx + 26, ly + 10, 5, S.cs ? rc(l[i].first) : g.col);
             text(g.name, 14, 1, rx + 54, ly + 2, hexc(INK), 0, rw - 160);
             text(dur(l[i].second), 13, 1, rx + rw - 20, ly + 3, hexc(MUTE), 2);
             ly += 30;
         }
+        moreRow(l.size(), show, rx + 54, ly + 2);
     }
-    int N = (int)u.days.size(), from = std::max(0, N - 365), played = 0, tot = 0, longest = 0, run = 0;
+    int N = (int)u.days.size(), from = std::max(firstPlay(u), N - 365), played = 0, tot = 0, longest = 0, run = 0;
     for (int i = from; i < N; i++) { if (u.days[i].tot) { played++; tot += u.days[i].tot; } }
     for (int i = 0; i < N; i++) { run = u.days[i].tot ? run + 1 : 0; longest = std::max(longest, run); }
     int cur = 0, i = N - 1;
+    // nothing played today yet doesnt kill the streak, may oras pa
     if (i >= 0 && !u.days[i].tot) i--;
     while (i >= 0 && u.days[i].tot) { cur++; i--; }
-    std::string L[4] = {"Days played", "Current streak " + EMO.at("streak"), "Longest streak", "Daily average"};
+    std::string L[4] = {"Days played", "Current streak " + EMO.at("streak"), "Longest streak", "Per day played"};
     std::string V[4] = {std::to_string(played) + " / " + std::to_string(N - from), std::to_string(cur) + (cur == 1 ? " day" : " days"),
                         std::to_string(longest) + (longest == 1 ? " day" : " days"), dur(played ? tot / played : 0)};
     for (int k = 0; k < 4; k++) {
@@ -594,14 +632,13 @@ void calDraw(float dt) {
     }
 }
 
-// =================================================================== about
 struct Link { const char* ic; Uint32 a, b; const char* t; const char* s; const char* q; bool ph; };
 static const Link LINKS[4] = {
     {"code", 0x64748b, 0x1e293b, "Source code", "github.com/Jideeh1/NX-Activity-Log", "The project repository", false},
     {"coffee", 0xff9a76, 0xe5483a, "Support on Ko-fi", "ko-fi.com/jideeh", "Buy Jideeh a coffee", false},
     {"total", 0xc084fc, 0x6d28d9, "Inspired by iiSU", "github.com/iisu-network/iiSU", "UI and UX inspiration", false},
     {"rec", 0x5ec8ff, 0x1d6fd6, "NX Activity Log", "github.com/tallbl0nde/NX-Activity-Log", "Play data reference, by tallbl0nde", false}};
-static float qrFlash = -10;
+static float qrFlash = -1000;
 static void showQR() { qrFlash = gT; toast("Scan the QR code with your phone " + EMO.at("hi")); }
 
 void abPress(int b) {
@@ -610,7 +647,7 @@ void abPress(int b) {
     else if (b == B_UP && S.ab > 1) S.ab -= 2;
     else if (b == B_DOWN && S.ab < 2) S.ab += 2;
     else if (b == B_A) showQR();
-    if (b >= B_LEFT && b <= B_DOWN) qrFlash = -10;
+    if (b >= B_LEFT && b <= B_DOWN) qrFlash = -1000;
 }
 
 void abDraw(float) {
