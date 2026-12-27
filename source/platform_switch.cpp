@@ -26,6 +26,7 @@
 #include <strings.h>
 #include <vector>
 
+void watchStop();   // crash_switch.cpp
 static bool g_pl = false, g_romfs = false, g_psm = false, g_caps = false;
 
 bool platInit() {
@@ -53,10 +54,12 @@ void platExit() {
     if (g_pl) plExit();
     if (g_romfs) romfsExit();
     platUpdateFinish();
+    watchStop();
     appletUnlockExit();
 }
 
-bool platRunning() { return appletMainLoop(); }
+std::atomic<u32> gBeat{0};
+bool platRunning() { gBeat++; return appletMainLoop(); }
 
 static u32 padStyle(int pad) { return hidGetNpadStyleSet(pad ? HidNpadIdType_No2 : HidNpadIdType_No1); }
 bool platPadOn(int pad) { return padStyle(pad) || (!pad && hidGetNpadStyleSet(HidNpadIdType_Handheld)); }
@@ -124,6 +127,7 @@ static bool isApp() {
 bool platCanLaunch() { return isApp() || hosversionAtLeast(11, 0, 0); }
 
 bool platLaunch(u64v appId, const u64v id[2]) {
+    platMark("launch");
     if (isApp()) return R_SUCCEEDED(appletRequestLaunchApplication(appId, NULL));
     AccountUid uid = {{id[0], id[1]}};
     return R_SUCCEEDED(libappletRequestToLaunchApplication(appId, uid, NULL, 0, 0));
@@ -640,6 +644,7 @@ static void readAlbum() {
         u64 n = 0, got = 0;
         if (R_FAILED(ex ? capsaGetAlbumFileCountEx0(st, both, &n) : capsaGetAlbumFileCount(st, &n))) { bad = true; continue; }
         if (!n) continue;
+        n = std::min<u64>(n, 30000);
         std::vector<CapsAlbumEntry> buf(n);
         if (R_SUCCEEDED(ex ? capsaGetAlbumFileListEx0(st, both, &got, buf.data(), n) : capsaGetAlbumFileList(st, &got, buf.data(), n)))
             all.insert(all.end(), buf.begin(), buf.begin() + std::min(got, n));
@@ -721,22 +726,25 @@ std::vector<AlbumShot> platAlbumList(u64v appId) {
     return out;
 }
 
+static bool said(const char* what, Result rc) { platMark(what, rc); return R_SUCCEEDED(rc); }
+// photos n videos go thru 2 different lines to the console, n i dont trust it to pick up both at once. isa isa lang
+static std::mutex g_line;
+template <class F> static Result ask(F f) { std::lock_guard<std::mutex> l(g_line); return f(); }
 static SDL_Surface* albumLoad(const AlbumShot& s, bool thumb) {
     if (!g_caps) return nullptr;
     CapsAlbumFileId f = shotId(s);
     u64 fsz = 0;
-    if (s.video) fsz = 0x100000;
-    else if (R_FAILED(capsaGetAlbumFileSize(&f, &fsz)) || !fsz) fsz = 0x80000;
+    if (!said("photo size", ask([&] { return capsaGetAlbumFileSize(&f, &fsz); })) || !fsz) fsz = 0x80000;
     int W = thumb ? 320 : 1280, H = thumb ? 180 : 720;
     size_t isz = (size_t)W * H * 4;
     void* pix = malloc(isz);
     void* work = malloc(fsz);
     SDL_Surface* out = nullptr;
     u64 w = 0, h = 0;
-    Result rc = pix && work ? (thumb ? capsaLoadAlbumScreenShotThumbnailImage(&w, &h, &f, pix, isz, work, fsz)
-                                     : capsaLoadAlbumScreenShotImage(&w, &h, &f, pix, isz, work, fsz))
-                            : MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
-    if (R_SUCCEEDED(rc) && w && h && w * h * 4 <= isz) {
+    Result rc = !pix || !work ? MAKERESULT(Module_Libnx, LibnxError_OutOfMemory)
+              : ask([&] { return thumb ? capsaLoadAlbumScreenShotThumbnailImage(&w, &h, &f, pix, isz, work, fsz)
+                                       : capsaLoadAlbumScreenShotImage(&w, &h, &f, pix, isz, work, fsz); });
+    if (said("photo", rc) && w && h && w * h * 4 <= isz) {
         out = SDL_CreateRGBSurfaceWithFormat(0, (int)w, (int)h, 32, SDL_PIXELFORMAT_RGBA32);
         if (out)
             for (u64 y = 0; y < h; y++) memcpy((Uint8*)out->pixels + y * out->pitch, (Uint8*)pix + y * w * 4, w * 4);
@@ -749,7 +757,7 @@ static SDL_Surface* albumJpeg(const AlbumShot& s) {
     std::vector<u8> b(0x20000);
     CapsAlbumFileId f = shotId(s);
     u64 n = 0;
-    if (!g_caps || R_FAILED(capsaLoadAlbumFileThumbnail(&f, &n, b.data(), b.size())) || !n) return nullptr;
+    if (!g_caps || !said("small jpeg", ask([&] { return capsaLoadAlbumFileThumbnail(&f, &n, b.data(), b.size()); })) || !n) return nullptr;
     return IMG_Load_RW(SDL_RWFromConstMem(b.data(), (int)std::min<u64>(n, b.size())), 1);
 }
 
@@ -769,17 +777,17 @@ struct Clip {
         while (g_caps && hosversionAtLeast(4, 0, 0)) {
             {
                 std::lock_guard<std::mutex> lk(door);
-                ok = R_SUCCEEDED(capsaOpenAlbumMovieStream(&st, &f));
+                ok = said("video open", ask([&] { return capsaOpenAlbumMovieStream(&st, &f); }));
                 in += ok;
                 if (ok || !in || armGetSystemTick() > end) break;
             }
             svcSleepThread(30000000ULL);
         }
-        if (ok && R_FAILED(capsaGetAlbumMovieStreamSize(st, &size))) size = 0;
+        if (ok && (!said("video size", ask([&] { return capsaGetAlbumMovieStreamSize(st, &size); })) || size > 1ULL << 31)) size = 0;
     }
     ~Clip() {
         if (!ok) return;
-        capsaCloseAlbumMovieStream(st);
+        said("video closed", ask([&] { return capsaCloseAlbumMovieStream(st); }));
         std::lock_guard<std::mutex> lk(door);
         in--;
     }
@@ -796,7 +804,8 @@ struct Clip {
                 i = turn = (turn + 1) % 3;
                 blk[i].at = ~0ULL;
                 try { blk[i].b.resize(BLK); } catch (...) { return false; }
-                if (R_FAILED(capsaReadMovieDataFromAlbumMovieReadStream(st, (s64)b, blk[i].b.data(), BLK, &got))) return false;
+                Result rc = ask([&] { return capsaReadMovieDataFromAlbumMovieReadStream(st, (s64)b, blk[i].b.data(), BLK, &got); });
+                if (R_FAILED(rc)) return said("video read", rc);
                 blk[i].at = b;
             }
             size_t k = std::min<size_t>(n, (size_t)(BLK - (off - b)));
@@ -807,9 +816,9 @@ struct Clip {
     }
     SDL_Surface* still() {
         u64 n = 0, got = 0;
-        if (!ok || R_FAILED(capsaGetAlbumMovieReadStreamImageDataSize(st, &n)) || !n || n > 0x400000) return nullptr;
+        if (!ok || !said("still size", ask([&] { return capsaGetAlbumMovieReadStreamImageDataSize(st, &n); })) || !n || n > 0x400000) return nullptr;
         std::vector<u8> b(n);
-        if (R_FAILED(capsaReadImageDataFromAlbumMovieReadStream(st, 0, b.data(), b.size(), &got)) || !got) return nullptr;
+        if (!said("still", ask([&] { return capsaReadImageDataFromAlbumMovieReadStream(st, 0, b.data(), b.size(), &got); })) || !got) return nullptr;
         return IMG_Load_RW(SDL_RWFromConstMem(b.data(), (int)std::min<u64>(got, n)), 1);
     }
 };
@@ -837,6 +846,7 @@ static void stayAwake(int who, bool on) {
 }
 void platClipOpen(const AlbumShot& s) {
     static bool hooked = false;
+    platMark("clip");
     platClipClose();
     if (g_rate && !hooked) { hooked = true; Mix_SetPostMix(clipSound, nullptr); }
     clipOpen(opener(s), g_rate);
@@ -860,6 +870,7 @@ ClipNow platClipNow() {
 SDL_Texture* platClipTex(SDL_Renderer* r) { return clipTexture(r); }
 
 void platFilmOpen(const AlbumShot& s, int w, int h, float at) {
+    platMark("film");
     filmOpen(opener(s), w, h, at);
     g_filmPath = s.path;
 }
@@ -943,6 +954,7 @@ static bool consoleCut(const AlbumShot& s, int from, int to, Task& t) {
 }
 
 void platCutStart(const AlbumShot& s, int from, int to) {
+    platMark("cut", from);
     platCutStop();
     CutFile c;
     if (!cutRead(CUTS, s.path, c)) { c.t = s.t; c.app = shotId(s).application_id; }
@@ -1002,14 +1014,14 @@ bool platCutDelete(const AlbumShot& s) {
 
 SDL_Surface* platAlbumThumb(const AlbumShot& s) {
     if (!s.path.empty()) return filmStill(opener(s), 0, 320, 180);
-    SDL_Surface* o = s.video ? albumJpeg(s) : albumLoad(s, true);
-    return o ? o : s.video ? albumLoad(s, true) : albumJpeg(s);
+    SDL_Surface* o = s.video ? nullptr : albumLoad(s, true);
+    return o ? o : albumJpeg(s);
 }
 SDL_Surface* platAlbumImage(const AlbumShot& s) {
     if (!s.path.empty()) return filmStill(opener(s), 0, 1280, 720);
     SDL_Surface* o = nullptr;
     if (s.video) { Clip c(s); o = c.still(); }
-    if (!o) o = albumLoad(s, false);
+    else o = albumLoad(s, false);
     return o ? o : platAlbumThumb(s);
 }
 
@@ -1019,10 +1031,13 @@ std::vector<RawUser> platLoadUsers(const std::function<void(float)>& progress, c
     s32 total = 0;
     if (R_FAILED(accountListAllUsers(uids, ACC_USER_LIST_SIZE, &total))) return users;
     progress(0.05f);
+    platMark("load: album");
     readAlbum();
     readCuts();
+    platMark("load: games");
 
     std::vector<App> apps = loadApps(progress, known);
+    platMark("load: play log");
     LogDump dump;
     Sessions ses = loadSessions(progress, dump);
     std::vector<PlayTotal> totals;

@@ -78,7 +78,7 @@ void medal(const char* type, int n, float x, float y, float size, float swing = 
 void btGlyph(const std::string& k, float x, float y, Col c);
 float hintItem(const std::string& k, const std::string& label, float x, float y, Col c);
 void card(float x, float y, float w, float h, float r = 16, float alpha = .86f);
-void toast(const std::string& msg);
+void toast(const std::string& msg, float secs = 2.2f);
 void setTitle(const std::string& t, const std::string& sub = "");
 void setAcc(Col c);
 void addHit(float x, float y, float w, float h, std::function<void()> fn, int grab = 0);
@@ -98,12 +98,25 @@ i64 perStart(int p, int back = 0);
 int perBack(int p, i64 day);
 int perOldest(int p);
 
+// days in a row. a = first day (spot in User::days), n = how many, gi = that game only, -1 = any
+struct DayRun { int a = -1, n = 0, gi = -1; };
+extern const int GOALS[8];
+struct Streaks {
+    int now = 0, top = 0;
+    bool today = false;
+    std::vector<DayRun> best, games;
+    std::vector<int> gnow;
+    int hit[8];                        // the day each goal happened for the first time, -1 = still waiting
+};
+const Streaks& streaks();
+void openStreaks();
+
 struct Whole { i64 a = 0, b = 0; int m = 0; };
 Whole wholeSpan(const User& u, int gi, int i, const Span& s);
 struct Moment { bool known = false; i64 a = 0, b = 0; int played = 0, sofar = 0; };
 Moment momentOf(const User& u, int gi, i64 t);
 
-// of = overview, rk = ranking, rs rb = records, cs cd rz = calendar, ab = about, same order as view 0 to 4. df dl di = game sheet, hs ho hi = history, av ai = album. vowels cost extra
+// of = overview, rk = ranking, rs rb = records, cs cd rz ss = calendar, ab = about, same order as view 0 to 4. df dl di = game sheet, hs ho hi = history, av ai = album. vowels cost extra
 struct UiState {
     int view = 0;
     bool grid = false;
@@ -111,7 +124,7 @@ struct UiState {
     int per = 1, sort = 0, rk = 0;
     int back = 0;
     int rs = 0, rb = -1;
-    int cs = 0, cd = -1;
+    int cs = 0, cd = -1, ss = 0;
     int ab = 0;
     bool det = false;
     bool hist = false;
@@ -139,6 +152,7 @@ void ovKeep(bool save);
 u64v rkPicked();         void rkPick(u64v id);
 void recDraw(float dt);  void recPress(int b);
 void calDraw(float dt);  void calPress(int b);
+u64v ssPicked();         void ssPick(u64v id);
 void abDraw(float dt);   void abPress(int b);
 void detDraw(float dt);  void detPress(int b);  void openDet(int gi, const std::vector<int>& list);
 void closeDet();

@@ -37,6 +37,10 @@ bool platInit();
 void platExit();
 bool platRunning();
 
+// a crumb for crash.txt, so i know where it was before it died. any thread, n the text has to be a literal cuz we only keep the pointer
+void platMark(const char* what, int n = 0);
+bool platCrashed();                      // once, first thing in main. true = the last run died n left a note
+
 // runs on a loading thread, both callbacks too. known(id) = u already have its name + icon, so those come back empty
 std::vector<RawUser> platLoadUsers(const std::function<void(float)>& progress, const std::function<bool(u64v)>& known);
 

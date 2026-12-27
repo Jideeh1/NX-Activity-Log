@@ -728,7 +728,7 @@ static bool g_slide = false;
 static SDL_Rect g_base{0, 0, 1280, 720};
 
 void clip(float x, float y, float w, float h) {
-    SDL_Rect r{(int)x, (int)y, (int)w, (int)h}, o;
+    SDL_Rect r{(int)x, (int)y, std::max(0, (int)w), std::max(0, (int)h)}, o;
     if (g_slide && !SDL_IntersectRect(&r, &g_base, &o)) o = SDL_Rect{0, 0, 0, 0};
     SDL_RenderSetClipRect(gR, g_slide ? &o : &r);
 }

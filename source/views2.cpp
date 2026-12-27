@@ -221,10 +221,85 @@ void calShiftMonth(int dm) {
     S.cd = std::max(0, std::min(dayIndex(ymd(y, t.tm_mon + dm, std::min(t.tm_mday, nd))), (int)u.days.size() - 1));
 }
 
+const int GOALS[8] = {3, 7, 14, 30, 50, 100, 200, 365};
+static const int SROWS = 5, SGAMES = 3;
+
+const Streaks& streaks() {
+    static Streaks s;
+    static int kU = -1, kG = -1;
+    static i64 kD = -1;
+    if (kU == gUi && kG == gDataGen && kD == gToday) return s;
+    kU = gUi; kG = gDataGen; kD = gToday;
+    s = Streaks();
+    std::fill(s.hit, s.hit + 8, -1);
+    const User& u = U();
+    const int N = (int)u.days.size(), G = (int)u.games.size();
+    std::vector<DayRun> run(G), top(G);
+    DayRun r;
+    for (int i = 0; i < N; i++) {
+        const Day& d = u.days[i];
+        if (d.tot > 0) {
+            if (!r.n++) r.a = i;
+            for (int k = 0; k < 8; k++) if (r.n == GOALS[k] && s.hit[k] < 0) s.hit[k] = i;
+        }
+        for (auto& p : d.per) {
+            if (p.second <= 0 || p.first < 0 || p.first >= G) continue;
+            DayRun& g = run[p.first];
+            if (g.n && g.a + g.n == i) g.n++;
+            else g = DayRun{i, 1, p.first};
+            if (g.n >= top[p.first].n) top[p.first] = g;
+        }
+        // nothing played today yet doesnt kill the streak, may oras pa
+        if (i == N - 1) { s.now = r.n; s.today = d.tot > 0; }
+        if (i == N - 1 || d.tot <= 0) {
+            s.top = std::max(s.top, r.n);
+            if (r.n > 1) s.best.push_back(r);
+            r.n = 0;
+        }
+    }
+    for (int g = 0; g < G; g++) {
+        s.gnow.push_back(run[g].n && run[g].a + run[g].n >= N - 1 ? run[g].n : 0);
+        if (top[g].n > 1) s.games.push_back(top[g]);
+    }
+    auto longer = [](const DayRun& a, const DayRun& b) { return a.n != b.n ? a.n > b.n : a.a > b.a; };
+    std::stable_sort(s.best.begin(), s.best.end(), longer);
+    std::stable_sort(s.games.begin(), s.games.end(), longer);
+    return s;
+}
+
+// a streak = the day it started (stays put while it grows), a game = its id. ids are sobrang laki next to any date so one number does both
+u64v ssPicked() {
+    const Streaks& s = streaks();
+    const int n = std::min(SROWS, (int)s.best.size());
+    if (S.ss < n) return U().days[s.best[S.ss].a].t;
+    return S.ss - n < (int)s.games.size() ? U().games[s.games[S.ss - n].gi].id : 0;
+}
+void ssPick(u64v id) {
+    const Streaks& s = streaks();
+    const int n = std::min(SROWS, (int)s.best.size()), g = std::min(SGAMES, (int)s.games.size());
+    S.ss = 0;
+    for (int i = 0; i < n; i++) if ((u64v)U().days[s.best[i].a].t == id) S.ss = i;
+    for (int i = 0; i < g; i++) if (U().games[s.games[i].gi].id == id) S.ss = n + i;
+}
+
+static void streakPress(int b) {
+    const Streaks& s = streaks();
+    const int n = std::min(SROWS, (int)s.best.size()), g = std::min(SGAMES, (int)s.games.size());
+    if (b == B_UP) S.ss--;
+    else if (b == B_DOWN) S.ss++;
+    S.ss = std::max(0, std::min(S.ss, n + g - 1));
+    if (b != B_A || !(n + g)) return;
+    if (S.ss < n) { S.cs = 0; S.cd = s.best[S.ss].a + s.best[S.ss].n - 1; return; }
+    std::vector<int> l;
+    for (int i = 0; i < g; i++) l.push_back(s.games[i].gi);
+    openDet(l[S.ss - n], l);
+}
+
 void calPress(int b) {
     calClamp();
     int N = (int)U().days.size();
-    if (b == B_Y) { S.cs = (S.cs + 1) % 3; static const char* n[3] = {"Month", "Year ring", "Time of day"}; toast(n[S.cs]); }
+    if (b == B_Y) { S.cs = (S.cs + 1) % 4; static const char* n[4] = {"Month", "Year ring", "Time of day", "Streaks"}; toast(n[S.cs]); }
+    else if (S.cs == 3) streakPress(b);
     else if (S.cs == 1 && (b == B_UP || b == B_DOWN)) { S.rz = std::max(0, std::min(3, S.rz + (b == B_UP ? 1 : -1))); return; }
     else if (S.cs == 1 && S.rz == 0 && (b == B_LEFT || b == B_RIGHT)) calShiftMonth(b == B_RIGHT ? 1 : -1);
     else if (b == B_LEFT) S.cd--;
@@ -572,17 +647,126 @@ static void calClock() {
     if (sel.t == gToday) rrect(bx0 + bw * nowMin() / 1440 - 1, by + 2, 2.5f, 30, 1, hexc(0xef4444));
 }
 
+static std::string runText(i64 a, i64 b) {
+    const struct tm x = tmL(a), y = tmL(b);
+    std::string s = std::to_string(x.tm_mday);
+    if (x.tm_mon != y.tm_mon || x.tm_year != y.tm_year) s += std::string(" ") + MON3[x.tm_mon];
+    if (x.tm_year != y.tm_year) s += " " + std::to_string(x.tm_year + 1900);
+    return s + " – " + dShort(b);
+}
+static void flameDot(float cx, float cy, float r) { rgrad(cx - r, cy - r, r * 2, r * 2, r, hexc(0xfcc04a), hexc(0xf0701c), 1); }
+
+static void calStreaks() {
+    const Streaks& s = streaks();
+    User& u = U();
+    const int N = (int)u.days.size(), rows = std::min(SROWS, (int)s.best.size()), gs = std::min(SGAMES, (int)s.games.size());
+    S.ss = std::max(0, std::min(S.ss, rows + gs - 1));
+    setTitle(s.now ? plural(s.now, "day") + " in a row" : "Streaks", s.now && !s.today ? "play today to keep it" : "");
+    setAcc(hexc(0xf59e0b));
+    header("week", "Streaks");
+    const float x = VX, y = VY + 66, w = 764, h = 222;
+    card(x, y, w, h);
+    glow(x + 86, y + 112, 120, withA(hexc(0xffc27a), s.today ? .45f : .15f));
+    icon("week", x + 30, y + 54, 112, s.today ? 1 : .4f, s.today ? std::sin(gT * 2.4f) * 2.5f : 0);
+    text(std::to_string(s.now), 68, 1, x + 166, y + 66 - lineH(68, 1) * .5f + 14, hexc(INK));
+    text(s.now == 1 ? "day in a row" : "days in a row", 19, 1, x + 168, y + 128, hexc(INK));
+    text(s.today ? "Today counts already" : s.now ? "Play today to keep it going" : "Play today to start one", 13, 1, x + 168, y + 160, hexc(MUTE));
+
+    const float wx = x + 404, step = 48, cy = y + 118;
+    const i64 mon = perStart(1);
+    static const char* WD[7] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+    auto played = [&](int i) { const int k = N - 1 - (int)((gToday - mon) / 86400) + i; return k >= 0 && k < N && u.days[k].tot > 0; };
+    int cnt = 0;
+    for (int i = 0; i < 7; i++) cnt += played(i);
+    text("This week", 13, 1, wx, y + 30, hexc(MUTE));
+    text(plural(cnt, "day"), 13, 1, wx + step * 7 - 12, y + 30, hexc(INK), 2);
+    for (int i = 0; i < 6; i++) if (played(i) && played(i + 1)) rrect(wx + 18 + i * step, cy - 7, step, 14, 0, hexc(0xfddcab));
+    for (int i = 0; i < 7; i++) {
+        const float cx = wx + 18 + i * step;
+        const i64 t = mon + (i64)i * 86400;
+        text(WD[i], 12, 1, cx, y + 68, hexc(t == gToday ? INK : MUTE), 1);
+        if (played(i)) {
+            flameDot(cx, cy, 18);
+            softLine(cx - 7, cy + .5f, cx - 2, cy + 5.5f, 3.4f, WHITE);
+            softLine(cx - 2, cy + 5.5f, cx + 7.5f, cy - 5, 3.4f, WHITE);
+        } else if (t > gToday) circle(cx, cy, 4, hexc(0xd6dbe2));
+        else {
+            circle(cx, cy, 18, t == gToday ? WHITE : hexc(0xeef1f5));
+            if (t == gToday) rring(cx - 18, cy - 18, 36, 36, 18, 2.5f, hexc(0xf5a524));
+        }
+        text(std::to_string(tmL(t).tm_mday), 12, 1, cx, y + 148, hexc(t == gToday ? INK : MUTE), 1);
+    }
+
+    const float y2 = y + h + 12, my = y2 + 106, mx = x + 84, ms = 90;
+    card(x, y2, w, VY + VH - y2);
+    int nx = 0;
+    while (nx < 8 && GOALS[nx] <= s.now) nx++;
+    text("Milestones", 13, 1, x + 24, y2 + 20, hexc(MUTE));
+    if (nx < 8) text(plural(GOALS[nx] - s.now, "more day") + " until " + std::to_string(GOALS[nx]), 13, 1, x + w - 24, y2 + 20, hexc(INK), 2);
+    const float from = nx ? mx + (nx - 1) * ms : x + 24, base = nx ? GOALS[nx - 1] : 0;
+    const float to = nx > 7 ? mx + 7 * ms : from + (mx + nx * ms - from) * (s.now - base) / (GOALS[nx] - base);
+    rrect(x + 24, my - 4, mx + 7 * ms - x - 24, 8, 4, hexc(0xeceff4));
+    if (s.now) rgrad(x + 24, my - 4, std::max(8.f, to - x - 24), 8, 4, hexc(0xfcc04a), hexc(0xf0701c), 2);
+    for (int k = 0; k < 8; k++) {
+        const float cx = mx + k * ms;
+        const bool got = s.hit[k] >= 0;
+        circle(cx, my, 31, WHITE);
+        if (got) flameDot(cx, my, k == nx ? 22 : 28);
+        if (!got || k == nx) rring(cx - 28, my - 28, 56, 56, 28, 3, hexc(k == nx ? 0xf8bf4f : 0xe3e7ec));
+        const int pt = GOALS[k] > 99 ? 17 : 20;
+        text(std::to_string(GOALS[k]), pt, 1, cx, my - lineH(pt, 1) * .5f, got ? WHITE : hexc(k == nx ? INK : 0xb8bec8), 1);
+        if (!got) continue;
+        text(dShort(u.days[s.hit[k]].t), 12, 1, cx, my + 42, hexc(INK), 1);
+        text(ago(u.days[s.hit[k]].t), 11, 1, cx, my + 61, hexc(MUTE), 1);
+    }
+
+    const float rx = VX + 804, rw = 388;
+    card(rx, y, rw, 286);
+    text("Longest streaks", 13, 1, rx + 20, y + 20, hexc(MUTE));
+    if (!rows) {
+        text(EMO.at("sleep"), 22, 1, rx + rw / 2, y + 112, hexc(MUTE), 1);
+        text("Two days in a row and it starts", 14, 1, rx + rw / 2, y + 150, hexc(MUTE), 1);
+    }
+    for (int i = 0; i < rows; i++) {
+        const DayRun& r = s.best[i];
+        const float bx = rx + 14, by = y + 48 + i * 46, bw = rw - 28;
+        rrect(bx, by, std::max(70.f, bw * r.n / s.best[0].n), 38, 9, hexc(0xfff0d9));
+        const float tw = text(plural(r.n, "day"), 16, 1, bx + 14, midY(by, 38, 16), hexc(INK));
+        if (r.a + r.n >= N - 1) icon("week", bx + 22 + tw, by + 10, 18, r.a + r.n == N ? 1 : .4f);
+        text(runText(u.days[r.a].t, u.days[r.a + r.n - 1].t), 13, 1, bx + bw - 14, midY(by, 38, 13), hexc(MUTE), 2);
+        if (S.ss == i) focusRing(bx, by, bw, 38, 9, 4);
+        addHit(bx, by - 4, bw, 46, [i] { if (S.ss == i) streakPress(B_A); else S.ss = i; });
+    }
+    const float gy = VY + 364;
+    card(rx, gy, rw, 150);
+    text("Same game every day", 13, 1, rx + 20, gy + 14, hexc(MUTE));
+    if (!gs) text("Nothing yet", 14, 1, rx + 20, gy + 48, hexc(MUTE));
+    for (int i = 0; i < gs; i++) {
+        const DayRun& r = s.games[i];
+        const Game& g = u.games[r.gi];
+        const float bx = rx + 14, by = gy + 38 + i * 35;
+        if (g.icon) roundCover(g.icon, bx + 6, by + 3, 26, 26, 6); else rrect(bx + 6, by + 3, 26, 26, 6, g.col);
+        const float tw = textW(plural(r.n, "day"), 14, 1);
+        text(plural(r.n, "day"), 14, 1, bx + rw - 42, midY(by, 32, 14), hexc(INK), 2);
+        if (r.a + r.n >= N - 1) icon("week", bx + rw - 42 - tw - 22, by + 8, 16, r.a + r.n == N ? 1 : .4f);
+        text(g.name, 14, 1, bx + 42, midY(by, 32, 14), hexc(INK), 0, rw - 110 - tw);
+        if (S.ss == rows + i) focusRing(bx, by, rw - 28, 32, 9, 3);
+        addHit(bx, by - 1, rw - 28, 35, [rows, i] { if (S.ss == rows + i) streakPress(B_A); else S.ss = rows + i; });
+    }
+}
+
 void calDraw(float dt) {
     calClamp();
     User& u = U();
     Day& d = u.days[S.cd];
+    seg(708, VY + 6, {"Month", "Year ring", "Time of day", "Streaks"}, S.cs, [](int i) { S.cs = i; });
+    rightHint("Y", "Change view");
+    if (S.cs == 3) return calStreaks();
     setTitle(dLong(d.t), d.tot ? dur(d.tot) : "");
     int top = -1, tm = 0;
     for (auto& kv : d.per) if (kv.second > tm) { tm = kv.second; top = kv.first; }
     setAcc(top >= 0 ? u.games[top].col : u.col);
     header("cal", S.cs == 0 ? monthYear(d.t) : S.cs == 1 ? ringTitle(d) : "When you play");
-    seg(708, VY + 6, {"Month", "Year ring", "Time of day"}, S.cs, [](int i) { S.cs = i; });
-    rightHint("Y", "Change view");
     if (S.cs == 0) calMonth(); else if (S.cs == 1) calRing(dt); else calClock();
 
     const float rx = VX + 804, rw = 388;
@@ -614,21 +798,16 @@ void calDraw(float dt) {
         }
         moreRow(l.size(), show, rx + 54, ly + 2);
     }
-    int N = (int)u.days.size(), from = std::max(firstPlay(u), N - 365), played = 0, tot = 0, longest = 0, run = 0;
+    int N = (int)u.days.size(), from = std::max(firstPlay(u), N - 365), played = 0, tot = 0;
     for (int i = from; i < N; i++) { if (u.days[i].tot) { played++; tot += u.days[i].tot; } }
-    for (int i = 0; i < N; i++) { run = u.days[i].tot ? run + 1 : 0; longest = std::max(longest, run); }
-    int cur = 0, i = N - 1;
-    // nothing played today yet doesnt kill the streak, may oras pa
-    if (i >= 0 && !u.days[i].tot) i--;
-    while (i >= 0 && u.days[i].tot) { cur++; i--; }
     std::string L[4] = {"Days played", "Current streak " + EMO.at("streak"), "Longest streak", "Per day played"};
-    std::string V[4] = {std::to_string(played) + " / " + std::to_string(N - from), std::to_string(cur) + (cur == 1 ? " day" : " days"),
-                        std::to_string(longest) + (longest == 1 ? " day" : " days"), dur(played ? tot / played : 0)};
+    std::string V[4] = {std::to_string(played) + " / " + std::to_string(N - from), plural(streaks().now, "day"), plural(streaks().top, "day"), dur(played ? tot / played : 0)};
     for (int k = 0; k < 4; k++) {
         float x = rx + (k % 2) * (rw / 2 + 5), y = VY + 364 + (k / 2) * 80, w = rw / 2 - 5;
         card(x, y, w, 70, 12);
         text(L[k], 13, 1, x + 16, y + 14, hexc(MUTE), 0, w - 24);
         text(V[k], 19, 1, x + 16, y + 36, hexc(INK));
+        if (k == 1 || k == 2) addHit(x, y, w, 70, openStreaks);
     }
 }
 

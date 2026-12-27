@@ -17,7 +17,7 @@ INCLUDES    := include
 
 APP_TITLE   := Activity Log
 APP_AUTHOR  := Jideeh
-APP_VERSION := 2.1.0
+APP_VERSION := 2.2.0
 
 ARCH     := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 CFLAGS   := -g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES)

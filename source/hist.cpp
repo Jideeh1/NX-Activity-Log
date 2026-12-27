@@ -71,6 +71,7 @@ float histShown() { return histA.v; }
 float albShown() { return albA.v; }
 
 void openHist(int scale) {
+    platMark("history");
     S.hist = true;
     S.ho = 0;
     histKey.clear();
@@ -431,27 +432,30 @@ static bool albQuit = false;
 
 static bool sameJob(const Job& a, const Job& b) { return a.kind == b.kind && a.gen == b.gen && sameShot(a.shot, b.shot); }
 static void doJob(Job& j) {
+    platMark(j.kind == J_LEN ? "album: video length" : j.kind == J_BIG ? "album: big picture" : j.shot.video ? "album: video thumb" : "album: photo thumb");
     try {
         if (j.kind == J_LEN) { j.secs = platVideoSeconds(j.shot); return; }
         SDL_Surface* s = j.kind == J_BIG ? platAlbumImage(j.shot) : platAlbumThumb(j.shot);
         if (s && s->format->format != SDL_PIXELFORMAT_RGBA32) { j.pic = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_RGBA32, 0); SDL_FreeSurface(s); }
         else j.pic = s;
     } catch (...) {}   // out of memory = no picture, not no app
+    platMark("album: got it", j.kind == J_LEN ? (int)j.secs : j.pic != nullptr);
 }
 static void albWorker() {
     std::unique_lock<std::mutex> l(albMx);
-    for (;;) {
+    for (;;) try {
         albCv.wait(l, [] { return albQuit || (!albWant.empty() && albDone.size() < 4); });
         if (albQuit) return;
-        Job j = albBusy = albWant.front();
+        Job j = std::move(albWant.front());
         albWant.pop_front();
+        albBusy = j;
         l.unlock();
         doJob(j);
         l.lock();
         albBusy.kind = -1;
         if (j.gen == albGen) albDone.push_back(j);
         else if (j.pic) SDL_FreeSurface(j.pic);
-    }
+    } catch (...) { albBusy.kind = -1; }
 }
 // cant stop a pic thats mid load, so albGen goes up n whatever comes back w/ the old number = basura
 void albVoid() {
@@ -528,7 +532,7 @@ static void gotBig(const SnapP& p, SDL_Texture* t) {
 }
 void albWork(int mid, int room) {
     static bool noThread = false;
-    if (!albTh.joinable() && !noThread) { try { albTh = std::thread(albWorker); } catch (...) { noThread = true; } }
+    if (!albTh.joinable() && !noThread) { try { albDone.reserve(8); albTh = std::thread(albWorker); } catch (...) { noThread = true; } }
     std::vector<SnapP>& v = albList();
     const int n = (int)v.size();
     for (int k = 0; k < 2; k++) {
@@ -539,6 +543,8 @@ void albWork(int mid, int room) {
             j = albDone.front();
             albDone.erase(albDone.begin());
         }
+        // this frame asked for it before it knew it was done. leave the wish in n every single pic gets loaded twice, sayang
+        albWish.erase(std::remove_if(albWish.begin(), albWish.end(), [&](const Job& w) { return sameJob(w, j); }), albWish.end());
         SDL_Texture* t = j.pic ? texFromSurface(j.pic, true) : nullptr;
         const int i = albFind(j.shot);
         if (i >= 0 && j.kind == J_LEN) v[i]->secs = std::max(0.f, j.secs);
@@ -570,6 +576,7 @@ void openAlb() {
     u64v id = U().games[detGame()].id;
     if (gAlbId != id) albDrop();
     gAlbId = id;
+    platMark("album", albCount(id));
     S.alb = true; S.ai = 0; S.av = false;
     albScroll.set(0);
     requestBlur();

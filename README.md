@@ -2,8 +2,8 @@
 
 A play-time log for the Nintendo Switch in the style of the 3DS Activity Log: total play time, top games
 (any day, week, month or year, and all time), play records by day/month/year, a calendar with a heatmap,
-a year ring and a time-of-day chart, a sheet per game with a Play button, its play history and its
-photos and videos from the Album, and an About page.
+a year ring, a time-of-day chart and your streaks, a sheet per game with a Play button, its play history
+and its photos and videos from the Album, and an About page.
 
 Made by Jideeh. UI and UX inspired by iiSU. Play data approach informed by NX Activity Log by tallbl0nde.
 Not affiliated with Nintendo.
@@ -148,6 +148,14 @@ against is `APP_VERSION` in the `Makefile`.
 The touchscreen works too, and dragging scrolls a long list. On a single Joy-Con held sideways, SL and SR change pages,
 and clicking the stick goes one period back in Top games and switches user everywhere else.
 
+## Streaks
+
+A streak is how many days in a row you played something. From two days on, the flame next to your name shows the one
+you're on. The flame is gray while you haven't played yet today, and the streak ends if you don't play before midnight.
+
+Tap the flame, or press **Y** in the calendar until you're on **Streaks**, to see your longest streaks, the goals you
+reached and when, and the games you played the most days in a row.
+
 ## Play times
 
 All-time numbers come from the console's own totals. Everything with a date (today, weeks, months, years, the calendar
@@ -157,13 +165,20 @@ If a number looks wrong, put an empty file named `debug_log` in `/switch/activit
 It writes `play-log.csv` next to it: the raw play log and the console's own totals. Users show up as `u1`, `u2` and so on,
 without names, but it does list what was played and when. Delete `debug_log` again when you're done.
 
+## If it crashes
+
+If the app crashes or freezes, it writes down what it was doing and shows you that note the next time you open it. A photo
+of that page is all you need to report the problem. The note is also in `/switch/activity-log/crash.txt`. It lists the
+app's last steps, without names or play times.
+
 ## Folders
 
 - `source/` the app (SDL2): `app.cpp` shell, data, input and page transitions, `views.cpp` Overview and Top games,
   `views2.cpp` Records, Calendar and About, `sheet.cpp` game sheet, user picker and launch, `hist.cpp` play history
   and album, `player.cpp` photo and video player, `clip.cpp` plays the videos, `cut.cpp` cuts them, `music.cpp` music
   player, `update_ui.cpp` and `update_switch.cpp` updates, `gfx.cpp` drawing, `playlog.cpp` turns the console's play
-  log into sessions, `platform_switch.cpp` everything that talks to the console (play data, titles, album, sound).
+  log into sessions, `platform_switch.cpp` everything that talks to the console (play data, titles, album, sound),
+  `crash_switch.cpp` writes the note when it crashes.
 - `romfs/` icons, medals, logo, QR codes, fonts, sound effects and music packed into the NRO.
 - `tools/make_qr.py` regenerates the About page QR codes (`python tools/make_qr.py` from this folder).
 - `mockups/` HTML mockups used to decide UI placement (ignored by git).

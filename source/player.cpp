@@ -105,11 +105,11 @@ static void copyTex(SDL_Texture* from, SDL_Texture*& to) {
     SDL_RenderCopy(gR, from, nullptr, nullptr);
     SDL_SetRenderTarget(gR, was);
 }
-// a clip takes its picture to the grave when it closes. so copy the last one first, or every slide starts w/ a blink
+// a closed clip leaves its last picture behind till the next one has its own. n that one only opens once the slide is done, so no copy needed
 static bool freeze() {
     if (!playMine() || !gRoll.tex) return false;
-    copyTex(gRoll.tex, gKept);
-    return gKept != nullptr;
+    gKept = gRoll.tex;
+    return true;
 }
 static void clipStop() {
     if (gRoll.on) platClipClose();
@@ -187,6 +187,7 @@ void playOpen() {
     auto& l = albList();
     if (l.empty()) return;
     S.ai = std::max(0, std::min(S.ai, (int)l.size() - 1));
+    platMark("player", S.ai);
     S.av = true;
     S.pv = PV_PLAYER;
     V.p = l[S.ai];
@@ -266,6 +267,7 @@ static void playShow(int j, int k) {
     auto& l = albList();
     if (j < 0 || j >= (int)l.size() || l[j] == V.p) return;
     const SnapP p = l[j];
+    platMark(p->shot.video ? "next: a video" : "next: a photo", j);
     const bool kept = freeze();
     if (k) {
         V.old = Gone{V.p, kept, false, V.to};
@@ -284,6 +286,7 @@ static void playShow(int j, int k) {
         V.old = Gone();
     }
     playSet(j);
+    platMark("next: done", V.moving);
 }
 static void playStep(int k) {
     const int n = (int)albList().size();
@@ -332,7 +335,7 @@ void playForget() {
 void playDrop() {
     playClear();
     albBigs(nullptr, 0);
-    Snap::drop(gKept);
+    gKept = nullptr;
     V.show.set(0);
     if (V.hush) musicHush(V.hush = false);
 }
@@ -674,7 +677,7 @@ static void playTick(float dt) {
         V.noR = V.saving || v < 1;
     } else if (V.reel && V.f.reel.o < .01f) { platFilmClose(); V.reel.reset(); }
     playFades(dt);
-    playAsk(load == L_OPENING);
+    playAsk(V.sliding || load == L_OPENING);
     SDL_Texture* pic = playMine() && gRoll.tex ? gRoll.tex : picOf(p);
     if (pic && (pic != V.litPic || shown != V.litT)) V.litMore = 3;
     if (pic && (V.lit -= dt) <= 0 && V.litMore > 0) { litTake(pic, !V.litPic); V.lit = .2f; V.litPic = pic; V.litT = shown; V.litMore--; }

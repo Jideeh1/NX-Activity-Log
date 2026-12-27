@@ -1,5 +1,6 @@
 #if defined(__SWITCH__) || defined(HAVE_FFMPEG)
 #include "clip.h"
+#include "platform.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -306,57 +307,65 @@ struct Player : ClipReader {
         }
     }
 
-    ~Player() {
-        { std::lock_guard<std::mutex> l(m); quit = true; }
-        cv.notify_all();
-        if (th.joinable()) th.join();
-        dropPics();
+    // same thread that opened it cleans it up, on its way out
+    void bury() {
+        platMark("clip: closing");
         dropPackets(vq);
         dropPackets(aq);
         av_frame_free(&tmp);
         swr_free(&swr);
         avcodec_free_context(&vid);
         avcodec_free_context(&aud);
+        platMark("clip: decoder gone");
+        close();
+    }
+    ~Player() {
+        { std::lock_guard<std::mutex> l(m); quit = true; }
+        cv.notify_all();
+        if (th.joinable()) th.join();
+        dropPics();
     }
 };
 
 static std::unique_ptr<Player> P;
+static std::unique_ptr<Player> gOld;   // the last one, still packing its bags. one decoder at a time tho, so the next clip waits for it
 static std::mutex gEar;         // the audio thread borrows P whenever it wants, so P only changes under this
 static std::vector<int16_t> gTail;
-static std::thread gBury;       // stopping a decoder takes a few frames, so it gets to die in private
 static SDL_Texture* gTex = nullptr;
 static int gTexW = 0, gTexH = 0;
+static bool gTexOn = false;
 
 void clipOpen(std::function<std::unique_ptr<ClipFile>()> open, int rate) {
     clipClose(false);
+    gOld.reset();
+    platMark("clip: new decoder");
     std::unique_ptr<Player> born(new Player);
     Player* p = born.get();
     p->opener = std::move(open);
     p->ears = rate > 0;
     if (rate > 0) p->rate = rate;
     p->stamp = SDL_GetPerformanceCounter();
-    try { p->th = std::thread([p] { try { p->run(); } catch (...) { std::lock_guard<std::mutex> l(p->m); p->dead = true; } }); }
+    try { p->th = std::thread([p] { try { p->run(); } catch (...) { std::lock_guard<std::mutex> l(p->m); p->dead = true; } p->bury(); }); }
     catch (...) { p->dead = true; }
     std::lock_guard<std::mutex> l(gEar);
     P = std::move(born);
 }
 void clipClose(bool wait) {
     if (P) {
-        if (gBury.joinable()) gBury.join();
-        Player* p = P.get();
-        p->quit = true;
+        gOld.reset();
+        P->quit = true;
         {
             std::lock_guard<std::mutex> e(gEar);
-            std::lock_guard<std::mutex> l(p->m);
-            p->cutSound();
-            if (!p->tail.empty()) gTail.swap(p->tail);
-            P.release();
+            std::lock_guard<std::mutex> l(P->m);
+            P->cutSound();
+            P->dropPics();
+            if (!P->tail.empty()) gTail.swap(P->tail);
+            gOld = std::move(P);
         }
-        try { gBury = std::thread([p] { delete p; }); } catch (...) { delete p; }
+        gOld->cv.notify_all();
     }
-    if (wait && gBury.joinable()) gBury.join();
-    if (gTex) SDL_DestroyTexture(gTex);
-    gTex = nullptr;
+    if (wait) gOld.reset();
+    gTexOn = false;
 }
 void clipPause(bool p) {
     if (!P) return;
@@ -404,18 +413,21 @@ void clipMix(int16_t* out, int n) {
 
 static void upload(SDL_Renderer* r, const AVFrame* f) {
     if (gTex && (gTexW != f->width || gTexH != f->height)) { SDL_DestroyTexture(gTex); gTex = nullptr; }
-    if (!gTex) {
+    if (!gTexOn) {
+        platMark("clip: first picture", f->height);
         // sdl thinks its 2003 n turns every video into dvd colors unless u tell it
         SDL_SetYUVConversionMode(f->color_range == AVCOL_RANGE_JPEG ? SDL_YUV_CONVERSION_JPEG
                                  : f->colorspace == AVCOL_SPC_BT709 ? SDL_YUV_CONVERSION_BT709
                                  : f->colorspace == AVCOL_SPC_SMPTE170M || f->colorspace == AVCOL_SPC_BT470BG ? SDL_YUV_CONVERSION_BT601
                                                                                                                : SDL_YUV_CONVERSION_AUTOMATIC);
+    }
+    if (!gTex) {
         gTex = SDL_CreateTexture(r, SDL_PIXELFORMAT_IYUV, SDL_TEXTUREACCESS_STREAMING, gTexW = f->width, gTexH = f->height);
         if (!gTex) return;
         SDL_SetTextureBlendMode(gTex, SDL_BLENDMODE_BLEND);
         SDL_SetTextureScaleMode(gTex, SDL_ScaleModeLinear);
     }
-    SDL_UpdateYUVTexture(gTex, nullptr, f->data[0], f->linesize[0], f->data[1], f->linesize[1], f->data[2], f->linesize[2]);
+    gTexOn = !SDL_UpdateYUVTexture(gTex, nullptr, f->data[0], f->linesize[0], f->data[1], f->linesize[1], f->data[2], f->linesize[2]);
 }
 SDL_Texture* clipTexture(SDL_Renderer* r) {
     if (!P) return nullptr;
@@ -439,6 +451,6 @@ SDL_Texture* clipTexture(SDL_Renderer* r) {
     P->cv.notify_all();
     if (f) upload(r, f);
     av_frame_free(&f);
-    return gTex;
+    return gTexOn ? gTex : nullptr;
 }
 #endif

@@ -9,6 +9,7 @@
 #include <ctime>
 #include <map>
 #include <set>
+#include <sstream>
 #include <thread>
 
 std::vector<User> gUsers;
@@ -264,8 +265,8 @@ void addHit(float x, float y, float w, float h, std::function<void()> fn, int gr
 static void dropHitsFrom(size_t n) { if (gHits.size() > n) gHits.erase(gHits.begin() + n, gHits.end()); }
 
 static std::string gToast;
-static float gToastT = -10;
-void toast(const std::string& m) { gToast = m; gToastT = gT; }
+static float gToastT = -10, gToastFor = 2.2f;
+void toast(const std::string& m, float secs) { gToast = m; gToastT = gT; gToastFor = secs; }
 
 static std::string gTitle, gSub;
 void setTitle(const std::string& t, const std::string& s) { gTitle = t; gSub = s; }
@@ -453,9 +454,43 @@ static bool gSfxDone = false, gInTap = false;
 void sfxOnce(int which) { platSfx(which); gSfxDone = true; }
 
 // instead of a sound call in every view we diff this before n after a press. new ui state goes in here too or its silent. lazy? yes. works? also yes
+// getting a txt off an sd card when ur not home, ay nako. so the crash note goes on screen n one phone pic of it is the whole bug report
+static std::vector<std::string> gNote[2];
+static bool noteOpen() {
+    const std::string all = platReadText("crash.txt");
+    if (all.size() > 5 && !all.compare(all.size() - 5, 5, "seen\n")) return false;
+    std::istringstream in(all);
+    std::string l;
+    int c = 0;
+    while (std::getline(in, l) && l.compare(0, 3, "x0 ")) {
+        if (!l.compare(0, 10, "last steps")) c = 1;
+        else if (!l.compare(0, 9, "came from")) c = 0;
+        if (!l.empty()) gNote[c].push_back(l);
+    }
+    if (gNote[1].size() > 30) gNote[1].erase(gNote[1].begin() + 1, gNote[1].end() - 29);
+    if (gNote[0].size() > 30) gNote[0].resize(30);
+    return !gNote[0].empty();
+}
+static bool noteUp() { return !gNote[0].empty(); }
+static void noteClose() {
+    platWriteText("crash.txt", platReadText("crash.txt") + "\nseen\n");
+    for (auto& c : gNote) c.clear();
+}
+static void noteDraw(float) {
+    if (!noteUp()) return;
+    rrect(0, 0, 1280, 720, 0, hexc(0xf3f4f8));
+    addHit(0, 0, 1280, 720, noteClose);
+    text("It crashed last time, sorry", 26, 1, 60, 24, hexc(INK));
+    text("A photo of this page shows what went wrong. It's also in /switch/activity-log/crash.txt", 14, 1, 60, 60, hexc(MUTE));
+    hintItem("A", "OK", 1156, 36, hexc(INK));
+    rrect(40, 94, 1200, 602, 22, WHITE);
+    for (int c = 0; c < 2; c++)
+        for (size_t i = 0; i < gNote[c].size(); i++) text(gNote[c][i], 14, 1, c ? 690 : 64, 106 + 19.2f * i, hexc(INK), 0, c ? 530 : 606);
+}
+
 static std::vector<long> uiSig() {
-    std::vector<long> v = {S.view, S.grid, S.of, S.per, S.back, S.sort, S.rk, gRefreshT >= 0, S.rs, S.rb, S.cs, S.cd, S.ab, S.det, S.di, S.hist, S.hs, S.ho, S.hi,
-            S.df, S.alb, S.ai, S.av, S.rz, S.pick, S.pickSel, S.bye, S.launching, gUi, (long)(gToastT * 1000)};
+    std::vector<long> v = {S.view, S.grid, S.of, S.per, S.back, S.sort, S.rk, gRefreshT >= 0, S.rs, S.rb, S.cs, S.cd, S.ss, S.ab, S.det, S.di, S.hist, S.hs, S.ho, S.hi,
+            S.df, S.alb, S.ai, S.av, S.rz, S.pick, S.pickSel, S.bye, S.launching, gUi, (long)(gToastT * 1000), noteUp()};
     auto m = musicSig();
     auto up = updSig(), pl = playSig();
     m.insert(m.end(), up.begin(), up.end());
@@ -539,8 +574,20 @@ static void drawTop() {
     if (S.det && sheet > .99f) return;
     size_t hits = gHits.size();
     gAlpha *= 1 - sheet;
+    const Streaks& st = streaks();
+    float end = 0;
+    if (st.now > 1) {
+        const std::string n = std::to_string(st.now);
+        const float fx = 24 + w + 10, fw = 43 + textW(n, 16, 1) + 16;
+        end = fx + fw;
+        pill(fx, 16, fw, 46);
+        icon("week", fx + 12, 26, 26, st.today ? 1 : .4f);
+        text(n, 16, 1, fx + 43, 39 - lineH(16, 1) * .5f, hexc(st.today ? INK : MUTE));
+        addHit(fx, 16, fw, 46, openStreaks);
+    }
     float tw = textW(gTitle, 21, 1) + (gSub.empty() ? 0 : 10 + textW(gSub, 13, 1));
-    gTitleW.t = clampf(tw + 60, 360, 560);
+    // long name + flame + long title dont all fit up here, so the title's the one that shrinks. sorry na
+    gTitleW.t = clampf(tw + 60, 360, std::max(360.f, std::min(560.f, 2 * (630 - end))));
     float W = gTitleW.v, X = 640 - W / 2;
     pill(X, 12, W, 54);
     // fit to the width its GOING to, not the one it has rn, or the title goes "Diablo I…" the whole time the pill's still growing
@@ -670,8 +717,8 @@ static void drawBottom(float dt) {
 
 static void drawToast() {
     float a = gT - gToastT;
-    if (a > 2.2f || gToast.empty()) return;
-    float k = a < .25f ? easeOut(a / .25f) : a > 1.9f ? 1 - (a - 1.9f) / .3f : 1;
+    if (a > gToastFor || gToast.empty()) return;
+    float k = a < .25f ? easeOut(a / .25f) : a > gToastFor - .3f ? (gToastFor - a) / .3f : 1;
     float w = textW(gToast, 15, 1) + 44, y = (S.av ? 396 : musicBarVisible() ? 496 : 584) + (1 - k) * 10;
     float sa = gAlpha;
     gAlpha *= clampf(k, 0, 1);
@@ -690,11 +737,17 @@ static void drawLogo(float cx, float cy, float s, float a, float t) {
     img(asset("img/logo.png"), cx - S2 / 2, cy - S2 / 2 - (1 - k) * 30, S2, S2, a * clampf(t / .35f, 0, 1));
 }
 
+static void streakHi() {
+    if (gUsers.empty()) return;
+    const Streaks& s = streaks();
+    if (s.today && std::find(GOALS, GOALS + 8, s.now) != GOALS + 8) toast(std::to_string(s.now) + " days in a row! " + EMO.at("streak"));
+}
 static void drawBoot(float dt) {
     gBootT += dt;
     if (gLoaded && gBootT > 1.4f && gBootOut < 0) {
         buildUsers(gRaw);
         gRaw.clear();
+        platMark("loaded", (int)gUsers.size());
         musicInit();
         platUpdateCheck("Jideeh1/NX-Activity-Log", APP_VERSION_STR);
         gBootOut = 0;
@@ -703,7 +756,7 @@ static void drawBoot(float dt) {
         setView(0);
     }
     float wipe = 0;
-    if (gBootOut >= 0) { gBootOut += dt; wipe = easeOut(clampf((gBootOut - .1f) / .6f, 0, 1)); if (gBootOut > .8f) { gBootOut = 99; return; } }
+    if (gBootOut >= 0) { gBootOut += dt; wipe = easeOut(clampf((gBootOut - .1f) / .6f, 0, 1)); if (gBootOut > .8f) { gBootOut = 99; if (!noteOpen()) streakHi(); return; } }
     float h = 720 * (1 - wipe);
     clip(0, 0, 1280, h);
     rgrad(0, 0, 1280, 720, 0, hexc(0xf6f0ff), hexc(0xe3f6ff), 1);
@@ -740,6 +793,7 @@ void requestBlur() { gWantBlur = true; }
 
 void setView(int v) {
     int nv = (v + 5) % 5;
+    platMark("page", nv);
     if (!S.boot && nv != S.view) {
         gPrevView = S.view;
         gSlideDir = v > S.view ? 1 : -1;
@@ -752,6 +806,11 @@ void setView(int v) {
     }
     S.view = nv;
     if (S.view == 0) ovReset();
+}
+void openStreaks() {
+    S.cs = 3;
+    S.ss = 0;
+    if (S.view != 3) setView(3);
 }
 
 static void drawView(float dt) {
@@ -805,6 +864,7 @@ std::vector<std::pair<std::string, std::string>> viewHints(bool right) {
     if (S.view == 3) {
         if (right) return {{"X", "Export"}, {"+", "Exit"}};
         if (S.cs == 1) return {{"◀▶", S.rz == 0 ? "Month" : "Day"}, {"▲▼", "Zoom"}};
+        if (S.cs == 3) return streaks().top > 1 ? decltype(viewHints(true)){{"▲▼", "Select"}, {"A", "Open"}} : decltype(viewHints(true)){{"Y", "Change view"}, {"−", "Switch user"}};
         return {{"✥", "Move"}, {"Y", "Change view"}};
     }
     return right ? decltype(viewHints(true)){{"A", "Show QR"}, {"+", "Exit"}} : decltype(viewHints(true)){{"✥", "Choose link"}, {"−", "Switch user"}};
@@ -833,6 +893,7 @@ std::string padName(int b) {
 
 static void pressInner(int b) {
     if (S.bye || S.launching) return;
+    if (noteUp()) { if (b == B_A || b == B_B) noteClose(); return; }
     if (updPress(b)) return;
     if (musicPress(b)) return;
     if (S.pick) return pickPress(b);
@@ -877,6 +938,7 @@ static std::atomic<bool> gStop(false);
 
 static void startRefresh(bool quiet) {
     if (gRefreshT >= 0 || S.boot) return;
+    platMark("refresh", quiet);
     gRefreshT = gT;
     gRefreshDone = false;
     gRefreshQuiet = quiet;
@@ -919,7 +981,7 @@ static void refreshTick() {
     u64v keepId = S.det && detGame() < (int)U().games.size() ? U().games[detGame()].id : 0;
     std::vector<u64v> keepList;
     if (S.det) for (int i : S.dl) if (i < (int)U().games.size()) keepList.push_back(U().games[i].id);
-    u64v uid[2] = {U().uid[0], U().uid[1]}, rkId = rkPicked();
+    u64v uid[2] = {U().uid[0], U().uid[1]}, rkId = rkPicked(), ssId = ssPicked();
     i64 keepDay = S.cd >= 0 && S.cd < (int)U().days.size() && U().days[S.cd].t != gToday ? U().days[S.cd].t : -1;
     int keepUi = gUi;
     i64 keepFrom = perStart(S.per, S.back), was = gToday;
@@ -939,6 +1001,7 @@ static void refreshTick() {
     }
     ovKeep(false);
     rkPick(rkId);
+    ssPick(ssId);
     S.cd = keepDay < 0 ? -1 : std::max(0, dayIndex(keepDay));
     int gi = -1;
     for (int i = 0; i < (int)U().games.size(); i++) if (keepId && U().games[i].id == keepId) gi = i;
@@ -950,10 +1013,10 @@ static float gRsX = 0, gRsY = 0, gRsHold = 0;
 static int gRsDir = -1;
 static bool gRsFree = true;
 
-static bool overlayUp() { return S.boot || S.det || S.pick || musicBarOpen() || musicListOpen() || updOpen() || S.bye || S.launching; }
+static bool overlayUp() { return S.boot || noteUp() || S.det || S.pick || musicBarOpen() || musicListOpen() || updOpen() || S.bye || S.launching; }
 // new popup = new bit in here. once this changes, a direction ur still holding stops counting till u let go, or it flies thru stuff u just opened
 static int screenNow() {
-    return S.view | S.det << 3 | S.hist << 4 | S.alb << 5 | S.av << 6 | S.pick << 7 | musicBarOpen() << 8 | musicListOpen() << 9 | updOpen() << 10 | (S.bye || S.launching) << 11 | S.pv << 12;
+    return S.view | S.det << 3 | S.hist << 4 | S.alb << 5 | S.av << 6 | S.pick << 7 | musicBarOpen() << 8 | musicListOpen() << 9 | updOpen() << 10 | (S.bye || S.launching) << 11 | S.pv << 12 | noteUp() << 16;
 }
 // easier to keep a direction than to start one, n the held axis gets a head start. w/o that diagonals flip flop n a wobbly thumb = 10 presses
 static int stickDir(float x, float y, int cur) {
@@ -978,7 +1041,8 @@ static void calStick(float dt) {
     if (k < 0) return;
     int d = k == B_RIGHT || k == B_UP ? 1 : -1;
     auto before = uiSig();
-    if (S.cs == 2) S.cd = std::max(0, std::min(S.cd + 7 * d, (int)U().days.size() - 1));
+    if (S.cs == 3) calPress(k);
+    else if (S.cs == 2) S.cd = std::max(0, std::min(S.cd + 7 * d, (int)U().days.size() - 1));
     else calShiftMonth(S.cs == 1 && S.rz == 0 ? 12 * d : d);
     if (uiSig() != before) platSfx(SFX_SELECT);
 }
@@ -1085,6 +1149,7 @@ static void drawFrame(float dt) {
     layer(S.det && S.alb, albDraw, dt);
     layer(S.pick, pickDraw, dt);
     layer(updOpen(), updDraw, dt);
+    layer(noteUp(), noteDraw, dt);
     launchDraw(dt);
     drawToast();
     drawBye(dt);
@@ -1093,6 +1158,7 @@ static void drawFrame(float dt) {
 
 int main(int argc, char** argv) {
     if (argc > 0) platSetSelfPath(argv[0]);
+    platCrashed();
     if (!platInit()) {
         platExit();
         return 0;
@@ -1206,6 +1272,7 @@ int main(int argc, char** argv) {
         SDL_RenderPresent(ren);
     }
     // save first, the console might only give us 15s. threads n fonts gotta be done before platExit pulls the plug on everything. shuffle this n bahala ka na
+    platMark("closing");
     gStop = true;
     prefsFlush();
     albStop();

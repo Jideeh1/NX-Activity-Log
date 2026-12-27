@@ -10,6 +10,7 @@ static int detGi = 0;
 
 void openDet(int gi, const std::vector<int>& list) {
     if (list.empty()) return;
+    platMark("game", gi);
     S.dl = list;
     S.di = 0;
     for (int i = 0; i < (int)list.size(); i++) if (list[i] == gi) S.di = i;
@@ -167,7 +168,12 @@ void detDraw(float dt) {
         if (m14[i]) { days++; tot += m14[i]; }
         mx = std::max(mx, m14[i]);
     }
-    text("Last 14 days · " + std::to_string(days) + (days == 1 ? " day, " : " days, ") + dur(tot) + (days ? "" : "  " + EMO.at("sleep")), 12, 1, cx + 20, ly + 18, hexc(MUTE));
+    const float said = text("Last 14 days · " + std::to_string(days) + (days == 1 ? " day, " : " days, ") + dur(tot) + (days ? "" : "  " + EMO.at("sleep")), 12, 1, cx + 20, ly + 18, hexc(MUTE));
+    const int row = detGi < (int)streaks().gnow.size() ? streaks().gnow[detGi] : 0;
+    if (row > 1) {
+        icon("week", cx + 32 + said, ly + 15, 17);
+        text(std::to_string(row) + " in a row", 12, 1, cx + 53 + said, ly + 18, hexc(0xd9670b));
+    }
     {
         float hlw = textW("Full history", 12, 1);
         Col hc = hexc(S.df == 2 ? 0x7c3aed : MUTE);
@@ -274,7 +280,7 @@ static void softText(const std::string& s, int pt, float x, float y, Col c, int 
     text(s, pt, 1, x, y, c, align, maxW);
 }
 float pickShown() { return pickIn.v; }
-void openPick() { S.pick = true; S.pickSel = gUi; pickIn.t = 1; requestBlur(); }
+void openPick() { platMark("user list"); S.pick = true; S.pickSel = gUi; pickIn.t = 1; requestBlur(); }
 void pickPress(int b) {
     int n = (int)gUsers.size();
     if (b == B_LEFT && S.pickSel > 0) S.pickSel--;
@@ -286,7 +292,7 @@ void pickPress(int b) {
         S.pick = false;
         pickIn.t = 0;
         if (changed) {
-            S.rk = 0; S.back = 0; S.rb = -1; S.cd = -1;
+            S.rk = 0; S.back = 0; S.rb = -1; S.cd = -1; S.ss = 0;
             ovReset();
             dropDet();
             setView(S.view);

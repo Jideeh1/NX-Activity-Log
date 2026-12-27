@@ -34,6 +34,8 @@ UpdateInfo platUpdateInfo() { UpdateInfo i; i.state = UPD_NONE; return i; }
 void platUpdateDownload() {}
 void platUpdateFinish() {}
 std::vector<AlbumShot> platAlbumList(u64v) { return {}; }
+void platMark(const char*, int) {}
+bool platCrashed() { return false; }
 SDL_Surface* platAlbumThumb(const AlbumShot&) { return nullptr; }
 SDL_Surface* platAlbumImage(const AlbumShot&) { return nullptr; }
 float platVideoSeconds(const AlbumShot&) { return 0; }
